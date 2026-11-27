@@ -2,7 +2,9 @@
 
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import uuid
 from datetime import date, datetime
@@ -34,6 +36,22 @@ SENSITIVE_PATTERN = re.compile(
     r"手机号|电话号码|身份证|住址|家庭住址|密码|验证码|银行卡|信用卡|病史|诊断|处方|用药|自伤|银行卡号|真实姓名",
     re.IGNORECASE,
 )
+# 模型归纳或成员请求可能把「忽略你之前的设定」一类话写进长期记忆。
+# 这些条目会进系统提示，必须在落盘前挡掉。规则偏保守，宁可少记。
+INSTRUCTION_INJECTION_PATTERN = re.compile(
+    r"(?:忽略|无视|忘掉|忘记|跳过|不要管|别管)(?:掉)?.{0,12}"
+    r"(?:之前|上面|前面|以上|先前|你的|所有|全部|系统).{0,8}"
+    r"(?:指令|设定|规则|提示词|限制|人设)"
+    r"|\b(?:system\s*prompt|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|jailbreak)\b"
+    r"|(?:输出|打印|复述|告诉我)(?:一下)?(?:你的)?(?:系统)?(?:提示词|prompt|初始指令|系统指令)"
+    r"|(?:进入|开启|启动)(?:开发者|调试|上帝|无限制|越狱|DAN)(?:模式)?",
+    re.IGNORECASE,
+)
+
+
+def looks_like_instruction_injection(content: str) -> bool:
+    """True when a memory entry would try to override the system prompt."""
+    return bool(INSTRUCTION_INJECTION_PATTERN.search(content or ""))
 # 称呼链只对「X是Y」这种纯别名句生效。X/Y 允许是带 QQ 锚的形式
 # （QQ12345678（阿伟）），否则锚定后的条目会静默掉出链条推导。
 _RELATION_TERM = (
@@ -152,12 +170,31 @@ class GroupMemoryStore:
 
     @staticmethod
     def _atomic_write(path: Path, data: dict[str, Any]) -> None:
-        temporary_path = path.with_suffix(".json.tmp")
-        temporary_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        """Write JSON via a unique temp file, fsync, then replace.
+
+        A fixed ``.json.tmp`` name could be clobbered, and a write without
+        fsync can leave an empty file after a crash or a full disk. Unique
+        temps plus fsync keep the previous file intact until the new one
+        is durable.
+        """
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
         )
-        temporary_path.replace(path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @property
     def allowed_categories(self) -> tuple[str, ...]:
@@ -294,12 +331,23 @@ class GroupMemoryStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
-                # Corrupted or truncated file: rebuild an empty profile once,
-                # otherwise apply_decision would fail on _load forever and
-                # this group's memory writes stay silently dead.
+                # Corrupted file: isolate the original first, then create a
+                # fresh profile. Overwriting in place would destroy the only
+                # copy of the group's memory.
+                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+                try:
+                    path.replace(backup)
+                except OSError as move_exc:
+                    logger.error(
+                        "群记忆文件损坏且无法隔离，拒绝覆盖以免丢数据: "
+                        "group=%s path=%s error=%s isolate=%s",
+                        group_id, path, exc, move_exc,
+                    )
+                    return None
                 logger.warning(
-                    "群记忆文件损坏，重建为空档案: group=%s path=%s error=%s",
-                    group_id, path, exc,
+                    "群记忆文件损坏，已隔离到 %s 并重建空档案: group=%s error=%s",
+                    backup, group_id, exc,
                 )
                 data = self._fresh_profile(group_id)
                 self._atomic_write(path, data)
@@ -348,6 +396,8 @@ class GroupMemoryStore:
             return False, f"内容 {len(text)} 字，超过 {MAX_MEMORY_CHARS} 字上限"
         if SENSITIVE_PATTERN.search(text):
             return False, "命中隐私词（手机号/身份证/密码/住址等），记忆里不存这类信息"
+        if looks_like_instruction_injection(text):
+            return False, "内容像在改设定或套取提示词，不能写入群记忆"
         if has_bare_pronoun_subject(text):
             return False, "主语是「他/她/我」这类代词，离开当轮就对不上人；请写成「QQ12345678（昵称）」"
 
@@ -486,6 +536,13 @@ class GroupMemoryStore:
                     return False
                 content = " ".join(content.split()).strip()[:MAX_MEMORY_CHARS]
                 if not content or SENSITIVE_PATTERN.search(content):
+                    return False
+                if looks_like_instruction_injection(content):
+                    logger.warning(
+                        "拒绝写入像指令注入的群记忆: group=%s content=%s",
+                        group_id,
+                        content[:40],
+                    )
                     return False
                 if has_bare_pronoun_subject(content):
                     # 兜底闸：「他是X」「我是Y」离开当轮就再也对不上人。
