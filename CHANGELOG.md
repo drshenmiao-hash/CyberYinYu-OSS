@@ -2,7 +2,9 @@
 
 ## [Unreleased]
 
-质量与可靠性改进（不改变默认对外命令，也不发布新版本号）。
+## [1.3.0] - 2026-11-27
+
+质量与可靠性改进：收紧联网抓取、记忆写入和本机图片下载，控制台改用会话 cookie，并补上自动化测试与 CI。不改变默认对外命令。
 
 ### 安全
 
@@ -36,6 +38,12 @@
 
 - 新增基于 pytest / pytest-asyncio 的自动化测试，覆盖消息解析、权限、并发门、群记忆、确认流程、SSRF、模型错误、限流、控制台鉴权和发布包内容。测试只使用模拟事件和本地夹具。
 - 新增 GitHub Actions `ci` 工作流：在分支推送和 PR 上安装依赖、语法检查、跑测试，并构建发布包做敏感文件检查。不会在每次 PR 上调用真实模型。既有的打 `v*` tag 自动发布流程保持不变。
+
+### 发布物
+
+- Linux：`cyberyinyu-1.3.0-linux.tar.gz`（含 `install.sh`、`run.sh` 与 `cyberyinyu.service`）
+- Windows：`cyberyinyu-1.3.0-windows.zip`（含 `install.ps1`、`start_bot.bat` 与 `view_logs.bat`）
+- `SHA256SUMS`：两个安装包的 SHA-256 校验和。
 
 ## [1.2.0] - 2026-11-27
 

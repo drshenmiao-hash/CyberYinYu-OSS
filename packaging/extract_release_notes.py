@@ -2,7 +2,7 @@
 """Extract release notes for a given tag from CHANGELOG.md.
 
 Usage:
-    python packaging/extract_release_notes.py v1.2.0 dist/RELEASE_NOTES.md
+    python packaging/extract_release_notes.py v1.3.0 dist/RELEASE_NOTES.md
 """
 from __future__ import annotations
 
