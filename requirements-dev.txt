@@ -1,0 +1,4 @@
+# 开发与 CI 使用，不随生产部署安装。测试不得调用真实模型或产生费用。
+-r requirements.txt
+pytest>=8,<9
+pytest-asyncio>=0.24,<1
