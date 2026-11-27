@@ -9,9 +9,13 @@
 3. 本地至少运行：
 
    ```bash
+   python -m pip install -r requirements-dev.txt
    python -m compileall -q .
-   python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8')) for p in pathlib.Path('.').rglob('*.py')]"
+   python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8')) for p in pathlib.Path('.').rglob('*.py') if '.venv' not in p.parts]"
+   python -m pytest
    ```
+
+   测试使用模拟 QQ 事件和本地夹具，不会调用真实模型或 NapCat，也不需要付费 API Key。测试通过不等于真实 NapCat 联调通过。
 
 4. 提交 PR，说明改动目的、行为变化与验证方式。
 

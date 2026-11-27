@@ -219,6 +219,19 @@ docs/                  架构与部署文档
 packaging/             Linux/Windows 安装脚本与打包工具
 ```
 
+## 测试
+
+自动化测试覆盖消息解析、并发门、群记忆、SSRF 边界、模型错误处理和发布包内容。全部使用模拟事件与本地夹具，**不会调用真实模型或产生费用**。
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+测试通过只说明自动化检查通过，不等于已经在真实 NapCat / QQ 账号上联调通过。
+
+GitHub Actions 会在分支推送和 Pull Request 上运行上述测试，并检查发布包是否混入密钥、日志或记忆文件。打 `v*` 标签触发的自动发布流程保持不变。
+
 ## 构建发布包
 
 在 Git 工作区运行以下命令。打包读取 Git 已跟踪的工作区文件，新文件需先暂存。

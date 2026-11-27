@@ -68,7 +68,7 @@ OpenAI 兼容模型服务
 | `bailian_web_search.py` | 判断端点/模型能否使用 `enable_search` |
 | `bailian_image_search.py` | 百炼 Responses API 图搜图 |
 | `deepseek_tools.py` | DeepSeek 官方 Search / Fetch / 直连模型，与百炼通道完全隔离 |
-| `web_fetch.py` | 打开模型指定的链接，带 SSRF 防护（拒绝内网/回环地址）与体积、字数上限 |
+| `web_fetch.py` | 打开模型指定的链接；解析、连接与每次重定向都拒绝非公网地址，并限制体积、字数和 PDF 页数 |
 | `image_gen.py` | 文生图与图像编辑，OpenAI 兼容 `images/generations` / `images/edits` |
 | `image_prompt.py` | 生图前的提示词润色与角色识别；用户原文一字不改 |
 | `saucenao.py` | SauceNAO 以图搜源，主备双 key、按日配额、结果挑选与格式化 |
@@ -102,7 +102,8 @@ OpenAI 兼容模型服务
 - 群号必须是纯数字，防止路径穿越。
 - 每个群一把 `threading.RLock`，把「读—改—写」整个窗口锁住。
 - 写入使用 `tmp` + `replace` 原子替换。
-- 文件损坏时在锁内重建空档案。
+- 文件损坏时先把原文件隔离为 `*.json.corrupt-<时间>`，再在锁内重建空档案。
+- 落盘前拒绝把「忽略设定 / 输出提示词」这类指令式内容写入记忆。
 - `apply_decision` 只接受 `confidence == "high"`，并校验分类、敏感词、去重与 200 条上限。
 - `context_for` 会推导「A=B=C」形式的称呼链，仅处理 `shared_context`、全匹配「A是B」、链长 ≥3 且无环。
 - 主体一律锚到 `QQ12345678（群名片）`；`memory/subject.py` 负责把「他/我」换成人称主体，判断不出来时反问而不是硬猜。
@@ -297,7 +298,8 @@ handle_event
 - `#搜索`、`#搜源`、`#画图`、`#改图`、`#ds*`、记忆审核与归纳都走后台任务，不阻塞 WS 循环。
 - `GroupMemoryStore` 使用 `threading.RLock`，前提是所有调用都在事件循环单线程内。
 - `ai/authority_guard.py` 只在系统侧提示模型「对方在要求越权」，真正的权限判定仍在 `bot.py` 的命令层。
-- `ai/web_fetch.py` 在解析目标地址和检查重定向时拒绝非公网地址。
+- `ai/web_fetch.py` 在解析目标地址、发起连接和跟随每一次重定向时拒绝非公网地址，并使用已校验的解析结果，避免 DNS rebinding。
+- 反向 WebSocket 同时只接受一条 NapCat 连接；新连接进入时关闭旧连接，避免重连期间重复处理事件。
 - 密钥只从环境变量读取，不写入代码；`.env.example` 只含占位值。
 - NapCat 与 bot 默认只绑定 `127.0.0.1`。
 
