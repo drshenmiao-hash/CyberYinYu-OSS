@@ -4,12 +4,50 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv("otowa.env")
+_ROOT = Path(__file__).resolve().parent
+_ENV_FILE = _ROOT / "otowa.env"
+# 固定读项目目录里的 otowa.env。从别的工作目录启动时，不再静默漏掉配置。
+load_dotenv(_ENV_FILE)
 
 _logger = logging.getLogger("cyberyinyu")
+
+
+def _config_error(key: str) -> RuntimeError:
+    if _ENV_FILE.is_file():
+        detail = f"在 {_ENV_FILE} 里没有读到有效的 {key}"
+    else:
+        detail = (
+            f"找不到配置文件 {_ENV_FILE}。"
+            "请把 .env.example 复制成这个路径，至少填上 BOT_QQ、NAPCAT_TOKEN、AI_API_KEY 后再启动。"
+            f"当前工作目录是 {Path.cwd()}，程序不会再从工作目录猜配置文件。"
+        )
+    return RuntimeError(f"无法启动：{detail}")
+
+
+def _env_int(name: str, default: str) -> int:
+    raw = os.getenv(name, default)
+    text = "" if raw is None else str(raw).strip()
+    try:
+        return int(text)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"无法启动：otowa.env 里的 {name}={text!r} 不是整数，改成数字后再启动。"
+        ) from exc
+
+
+def _env_float(name: str, default: str) -> float:
+    raw = os.getenv(name, default)
+    text = "" if raw is None else str(raw).strip()
+    try:
+        return float(text)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"无法启动：otowa.env 里的 {name}={text!r} 不是数字，改成数字后再启动。"
+        ) from exc
 
 
 def _normalize_base_url(raw: str) -> str:
@@ -34,7 +72,7 @@ def _normalize_base_url(raw: str) -> str:
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip() or DEEPSEEK_API_KEY
 if not AI_API_KEY:
-    raise RuntimeError("请在项目根目录 otowa.env 中设置 AI_API_KEY（或兼容旧配置 DEEPSEEK_API_KEY）")
+    raise _config_error("AI_API_KEY（或兼容旧配置 DEEPSEEK_API_KEY）")
 AI_BASE_URL = _normalize_base_url(
     os.getenv("AI_BASE_URL", "").strip()
     or os.getenv("DEEPSEEK_BASE_URL", "").strip()
@@ -60,9 +98,9 @@ AI_PROXY = os.getenv("AI_PROXY", "").strip() or DEEPSEEK_PROXY
 # 单次模型调用的墙钟上限。openai SDK 默认是 read=600s + 重试 2 次，端点一旦
 # 挂住（TCP 不断、只是不回），一次调用最坏占住 30 分钟并发槽位；带工具循环
 # 还要 ×3。90 秒足够慢思考模型出完 3500 token，再长就该让用户重发而不是干等。
-AI_REQUEST_TIMEOUT_SECONDS = max(10.0, float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "90")))
+AI_REQUEST_TIMEOUT_SECONDS = max(10.0, _env_float("AI_REQUEST_TIMEOUT_SECONDS", "90"))
 # 重试次数。宁可快速失败回一句"稍后再问"，也不要让一条消息在队列里躺半小时。
-AI_MAX_RETRIES = max(0, int(os.getenv("AI_MAX_RETRIES", "1")))
+AI_MAX_RETRIES = max(0, _env_int("AI_MAX_RETRIES", "1"))
 BAILIAN_WEB_SEARCH_ENABLED = os.getenv(
     "BAILIAN_WEB_SEARCH_ENABLED", os.getenv("QWEN_WEB_SEARCH_ENABLED", "true")
 ).strip().lower() in {
@@ -93,15 +131,15 @@ DEEPSEEK_TOOLS_FETCH_ENABLED = os.getenv(
     "DEEPSEEK_TOOLS_FETCH_ENABLED", "true"
 ).strip().lower() in {"1", "true", "yes", "on"}
 DEEPSEEK_TOOLS_SEARCH_COUNT = max(
-    1, min(50, int(os.getenv("DEEPSEEK_TOOLS_SEARCH_COUNT", "8")))
+    1, min(50, _env_int("DEEPSEEK_TOOLS_SEARCH_COUNT", "8"))
 )
 DEEPSEEK_TOOLS_TIMEOUT_SECONDS = max(
-    5.0, float(os.getenv("DEEPSEEK_TOOLS_TIMEOUT_SECONDS", "40"))
+    5.0, _env_float("DEEPSEEK_TOOLS_TIMEOUT_SECONDS", "40")
 )
 # 联网搜索人人可触发，**默认不限次数**（0 = 不限）。搜索按次计费（5 元/千次），
 # 真要收紧再设成大于 0 的小时限额即可，不用改代码。
 DEEPSEEK_TOOLS_HOURLY_LIMIT = max(
-    0, int(os.getenv("DEEPSEEK_TOOLS_HOURLY_LIMIT", "0"))
+    0, _env_int("DEEPSEEK_TOOLS_HOURLY_LIMIT", "0")
 )
 
 # --- 让模型自己打开链接（web_fetch 工具）----------------------------------
@@ -113,20 +151,20 @@ WEB_FETCH_ENABLED = os.getenv("WEB_FETCH_ENABLED", "true").strip().lower() in {
 }
 # 单次下载上限：12MB 够一份带图的论文，再大基本就是扫描件了。
 WEB_FETCH_MAX_BYTES = max(
-    256 * 1024, int(os.getenv("WEB_FETCH_MAX_BYTES", str(12 * 1024 * 1024)))
+    256 * 1024, _env_int("WEB_FETCH_MAX_BYTES", str(12 * 1024 * 1024))
 )
 # 塞给模型的正文字数：太大挤占上下文还费钱，40000 字（约 2 万 token，一份六页会议论文正好装完，30000 时会切掉尾巴），
 # 而且超长时是「保头保尾砍中间」，结论段不会丢。
-WEB_FETCH_MAX_CHARS = max(1000, int(os.getenv("WEB_FETCH_MAX_CHARS", "40000")))
+WEB_FETCH_MAX_CHARS = max(1000, _env_int("WEB_FETCH_MAX_CHARS", "40000"))
 WEB_FETCH_TIMEOUT_SECONDS = max(
-    5.0, float(os.getenv("WEB_FETCH_TIMEOUT_SECONDS", "25"))
+    5.0, _env_float("WEB_FETCH_TIMEOUT_SECONDS", "25")
 )
 # 25 次/小时/人：读网页是按次计费的能力，按人卡；0 = 不限。
-WEB_FETCH_HOURLY_LIMIT = max(0, int(os.getenv("WEB_FETCH_HOURLY_LIMIT", "25")))
+WEB_FETCH_HOURLY_LIMIT = max(0, _env_int("WEB_FETCH_HOURLY_LIMIT", "25"))
 
 BOT_QQ = os.getenv("BOT_QQ", "").strip()
 if not BOT_QQ:
-    raise RuntimeError("请在 otowa.env 中设置 BOT_QQ（NapCat 登录的机器人 QQ 号）")
+    raise _config_error("BOT_QQ（NapCat 登录的机器人 QQ 号）")
 BOT_NAME = os.getenv("BOT_NAME", "CyberYinYu").strip() or "CyberYinYu"
 BOT_NICKNAME = os.getenv("BOT_NICKNAME", "Bot").strip() or "Bot"
 # 本实例的 owner：用户级最高权威、记忆写入的最终确认人、付费工具默认白名单。
@@ -158,10 +196,10 @@ IMAGE_SEARCH_BASE_URL = (
     os.getenv("IMAGE_SEARCH_BASE_URL", "").strip() or AI_BASE_URL
 ).rstrip("/")
 IMAGE_SEARCH_API_KEY = os.getenv("IMAGE_SEARCH_API_KEY", "").strip() or AI_API_KEY
-IMAGE_SEARCH_HOURLY_LIMIT = max(1, int(os.getenv("IMAGE_SEARCH_HOURLY_LIMIT", "3")))
-IMAGE_SEARCH_MAX_IMAGES = max(1, min(10, int(os.getenv("IMAGE_SEARCH_MAX_IMAGES", "3"))))
+IMAGE_SEARCH_HOURLY_LIMIT = max(1, _env_int("IMAGE_SEARCH_HOURLY_LIMIT", "3"))
+IMAGE_SEARCH_MAX_IMAGES = max(1, min(10, _env_int("IMAGE_SEARCH_MAX_IMAGES", "3")))
 # 图搜图本身很慢（实测 108–226 秒），超时设短了会白花钱还拿不到结果。
-IMAGE_SEARCH_TIMEOUT_SECONDS = max(30, int(os.getenv("IMAGE_SEARCH_TIMEOUT_SECONDS", "300")))
+IMAGE_SEARCH_TIMEOUT_SECONDS = max(30, _env_int("IMAGE_SEARCH_TIMEOUT_SECONDS", "300"))
 IMAGE_SEARCH_UNLIMITED_QQ = frozenset(
     entry
     for entry in re.split(
@@ -195,13 +233,13 @@ IMAGE_GEN_SIZE = os.getenv("IMAGE_GEN_SIZE", "1024x1024").strip() or "1024x1024"
 # 留空 = 不往请求里塞 quality。网关对没见过的参数值会直接 400，宁可不传。
 IMAGE_GEN_QUALITY = os.getenv("IMAGE_GEN_QUALITY", "").strip()
 # 生图比搜图慢得多（实测 20 秒，高峰期会更久），超时设短了等于白花钱。
-IMAGE_GEN_TIMEOUT_SECONDS = max(30, int(os.getenv("IMAGE_GEN_TIMEOUT_SECONDS", "300")))
+IMAGE_GEN_TIMEOUT_SECONDS = max(30, _env_int("IMAGE_GEN_TIMEOUT_SECONDS", "300"))
 # 按张计费，所以两道闸：个人按窗口，全局每天。全局那道防的是"群里几个人一起刷"。
 # 键名叫 HOURLY 是历史原因（最初窗口就是 1 小时）；实际窗口由
 # IMAGE_GEN_WINDOW_HOURS 决定，当前语义 = 每 2 小时最多 3 张。
-IMAGE_GEN_HOURLY_LIMIT = max(1, int(os.getenv("IMAGE_GEN_HOURLY_LIMIT", "3")))
-IMAGE_GEN_WINDOW_HOURS = max(1, int(os.getenv("IMAGE_GEN_WINDOW_HOURS", "2")))
-IMAGE_GEN_DAILY_LIMIT = max(1, int(os.getenv("IMAGE_GEN_DAILY_LIMIT", "60")))
+IMAGE_GEN_HOURLY_LIMIT = max(1, _env_int("IMAGE_GEN_HOURLY_LIMIT", "3"))
+IMAGE_GEN_WINDOW_HOURS = max(1, _env_int("IMAGE_GEN_WINDOW_HOURS", "2"))
+IMAGE_GEN_DAILY_LIMIT = max(1, _env_int("IMAGE_GEN_DAILY_LIMIT", "60"))
 IMAGE_GEN_UNLIMITED_QQ = frozenset(
     entry
     for entry in re.split(
@@ -210,7 +248,7 @@ IMAGE_GEN_UNLIMITED_QQ = frozenset(
     if entry.isdecimal()
 )
 # 描述长度上限。按张计费，长度不影响成本，这里纯粹是防粘贴事故。
-IMAGE_GEN_MAX_PROMPT_CHARS = max(50, int(os.getenv("IMAGE_GEN_MAX_PROMPT_CHARS", "600")))
+IMAGE_GEN_MAX_PROMPT_CHARS = max(50, _env_int("IMAGE_GEN_MAX_PROMPT_CHARS", "600"))
 
 # --- 图像编辑（#改图）----------------------------------------------------
 #
@@ -246,20 +284,20 @@ IMAGE_PROMPT_POLISH_API_KEY = (
     os.getenv("IMAGE_PROMPT_POLISH_API_KEY", "").strip() or AI_API_KEY
 )
 IMAGE_PROMPT_POLISH_READY_CHARS = max(
-    20, int(os.getenv("IMAGE_PROMPT_POLISH_READY_CHARS", "80"))
+    20, _env_int("IMAGE_PROMPT_POLISH_READY_CHARS", "80")
 )
 # 润色只是加一道工序，不能变成新的等待来源：超时就退回原文。
 # 默认 30s：推理型模型（kimi-k3 系）润色实测 5–10s、角色识别实测可达 19s，
 # 原先 15s 会把后者切成超时。非推理模型不受影响（它几秒就返回了）。
 IMAGE_PROMPT_POLISH_TIMEOUT_SECONDS = max(
-    3.0, float(os.getenv("IMAGE_PROMPT_POLISH_TIMEOUT_SECONDS", "30"))
+    3.0, _env_float("IMAGE_PROMPT_POLISH_TIMEOUT_SECONDS", "30")
 )
 
 # 一次最多交几张图给 images/edits。实测多图可用（两张 = 1530 image tokens，
 # 正好是单图 765 的两倍，说明两张都真进了模型），但**槽位不代表主图**：把两张
 # 调换顺序，输出几乎一样。所以多图只适合「两张都是素材」的用法，描述里要自己
 # 说清哪张做什么。上限压到 2 是成本考虑——每多一张就多一份 image token。
-IMAGE_EDIT_MAX_IMAGES = max(1, min(4, int(os.getenv("IMAGE_EDIT_MAX_IMAGES", "2"))))
+IMAGE_EDIT_MAX_IMAGES = max(1, min(4, _env_int("IMAGE_EDIT_MAX_IMAGES", "2")))
 # 空@回复：对方只 @ 了机器人、没带任何内容时，回一句随机问候。
 EMPTY_MENTION_REPLY_ENABLED = os.getenv(
     "EMPTY_MENTION_REPLY_ENABLED", "true"
@@ -271,19 +309,19 @@ POKE_REPLY_ENABLED = os.getenv("POKE_REPLY_ENABLED", "true").strip().lower() in 
 # 同一会话两次回复之间的最小间隔；按住连戳时用它降噪。QQ 戳一戳动画本身约
 # 1 秒一次，2 秒才看得出「隔了一下」；再短等于每戳必回，群里会显得吵。
 POKE_REPLY_COOLDOWN_SECONDS = max(
-    0.0, min(60.0, float(os.getenv("POKE_REPLY_COOLDOWN_SECONDS", "2")))
+    0.0, min(60.0, _env_float("POKE_REPLY_COOLDOWN_SECONDS", "2"))
 )
 # 同一会话每分钟最多回几条：冷却之外的第二道闸，防止持续刷屏。
 POKE_REPLY_MAX_PER_MINUTE = max(
-    1, min(60, int(os.getenv("POKE_REPLY_MAX_PER_MINUTE", "8")))
+    1, min(60, _env_int("POKE_REPLY_MAX_PER_MINUTE", "8"))
 )
 # 群记忆写入的最终确认人。高危的记忆写入请求（涉及机器人自身身份/模型/规则、
 # 或声称得到某人授权）不会被自动写入，必须由这个 QQ 号本人拍板。
 MEMORY_CONFIRM_QQ = os.getenv("MEMORY_CONFIRM_QQ", "").strip() or OWNER_QQ
 # 待确认请求的存活时间。超时自动作废，避免陈年请求被一句话意外放行。
-MEMORY_CONFIRM_TTL_SECONDS = max(60, int(os.getenv("MEMORY_CONFIRM_TTL_SECONDS", "1800")))
+MEMORY_CONFIRM_TTL_SECONDS = max(60, _env_int("MEMORY_CONFIRM_TTL_SECONDS", "1800"))
 ONEBOT_WS_HOST = os.getenv("ONEBOT_WS_HOST", "127.0.0.1")
-ONEBOT_WS_PORT = int(os.getenv("ONEBOT_WS_PORT", "8080"))
+ONEBOT_WS_PORT = _env_int("ONEBOT_WS_PORT", "8080")
 ONEBOT_WS_PATH = os.getenv("ONEBOT_WS_PATH", "/onebot/v11/ws")
 GROUP_REPLY_ONLY_WHEN_MENTIONED = os.getenv("GROUP_REPLY_ONLY_WHEN_MENTIONED", "true").lower() in {
     "1", "true", "yes", "on"
@@ -298,34 +336,42 @@ GROUP_REPLY_TO_BOT_AS_MENTION = os.getenv(
 GROUP_BACKGROUND_ENABLED = os.getenv("GROUP_BACKGROUND_ENABLED", "false").strip().lower() in {
     "1", "true", "yes", "on"
 }
-GROUP_BACKGROUND_TTL_SECONDS = max(1.0, float(os.getenv("GROUP_BACKGROUND_TTL_SECONDS", "180")))
-GROUP_BACKGROUND_MAX_MESSAGES = max(1, int(os.getenv("GROUP_BACKGROUND_MAX_MESSAGES", "20")))
-GROUP_BACKGROUND_MAX_CHARS = max(1, int(os.getenv("GROUP_BACKGROUND_MAX_CHARS", "4000")))
-GROUP_BACKGROUND_MAX_GROUPS = max(1, int(os.getenv("GROUP_BACKGROUND_MAX_GROUPS", "100")))
-GROUP_BACKGROUND_MAX_TEXT_CHARS = max(1, int(os.getenv("GROUP_BACKGROUND_MAX_TEXT_CHARS", "600")))
-CONTEXT_MAX_TURNS = max(1, int(os.getenv("CONTEXT_MAX_TURNS", "50")))
-CONTEXT_TTL_SECONDS = max(60, int(os.getenv("CONTEXT_TTL_SECONDS", "86400")))
+GROUP_BACKGROUND_TTL_SECONDS = max(1.0, _env_float("GROUP_BACKGROUND_TTL_SECONDS", "180"))
+GROUP_BACKGROUND_MAX_MESSAGES = max(1, _env_int("GROUP_BACKGROUND_MAX_MESSAGES", "20"))
+GROUP_BACKGROUND_MAX_CHARS = max(1, _env_int("GROUP_BACKGROUND_MAX_CHARS", "4000"))
+GROUP_BACKGROUND_MAX_GROUPS = max(1, _env_int("GROUP_BACKGROUND_MAX_GROUPS", "100"))
+GROUP_BACKGROUND_MAX_TEXT_CHARS = max(1, _env_int("GROUP_BACKGROUND_MAX_TEXT_CHARS", "600"))
+CONTEXT_MAX_TURNS = max(1, _env_int("CONTEXT_MAX_TURNS", "50"))
+CONTEXT_TTL_SECONDS = max(60, _env_int("CONTEXT_TTL_SECONDS", "86400"))
 
 # 旧行为兼容：摘要默认关闭；这些值只在 CONTEXT_SUMMARY_ENABLED=true 时生效。
 CONTEXT_SUMMARY_ENABLED = os.getenv("CONTEXT_SUMMARY_ENABLED", "false").strip().lower() in {
     "1", "true", "yes", "on"
 }
-CONTEXT_SUMMARY_KEEP_TURNS = max(1, int(os.getenv("CONTEXT_SUMMARY_KEEP_TURNS", "8")))
-CONTEXT_SUMMARY_TRIGGER_TURNS = max(2, int(os.getenv("CONTEXT_SUMMARY_TRIGGER_TURNS", "20")))
-CONTEXT_SUMMARY_MIN_NEW_TURNS = max(1, int(os.getenv("CONTEXT_SUMMARY_MIN_NEW_TURNS", "4")))
-CONTEXT_SUMMARY_MAX_CHARS = max(200, int(os.getenv("CONTEXT_SUMMARY_MAX_CHARS", "6000")))
-CONTEXT_SUMMARY_MAX_INPUT_CHARS = max(100, int(os.getenv("CONTEXT_SUMMARY_MAX_INPUT_CHARS", "12000")))
+CONTEXT_SUMMARY_KEEP_TURNS = max(1, _env_int("CONTEXT_SUMMARY_KEEP_TURNS", "8"))
+CONTEXT_SUMMARY_TRIGGER_TURNS = max(2, _env_int("CONTEXT_SUMMARY_TRIGGER_TURNS", "20"))
+CONTEXT_SUMMARY_MIN_NEW_TURNS = max(1, _env_int("CONTEXT_SUMMARY_MIN_NEW_TURNS", "4"))
+CONTEXT_SUMMARY_MAX_CHARS = max(200, _env_int("CONTEXT_SUMMARY_MAX_CHARS", "6000"))
+CONTEXT_SUMMARY_MAX_INPUT_CHARS = max(100, _env_int("CONTEXT_SUMMARY_MAX_INPUT_CHARS", "12000"))
 # 本地保守预算，不代表任何模型的官方上下文窗口；按模型名只做兼容层选择。
-CONTEXT_SUMMARY_BUDGET_TOKENS = max(4000, int(os.getenv("CONTEXT_SUMMARY_BUDGET_TOKENS", "16000")))
+CONTEXT_SUMMARY_BUDGET_TOKENS = max(4000, _env_int("CONTEXT_SUMMARY_BUDGET_TOKENS", "16000"))
 # JSON 对象：精确模型名 -> 操作者明确设置的本地 token 预算。
-CONTEXT_SUMMARY_MODEL_BUDGETS = json.loads(os.getenv("CONTEXT_SUMMARY_MODEL_BUDGETS", "{}"))
-CONTEXT_SUMMARY_COMPLETION_RESERVE = max(1, int(os.getenv("CONTEXT_SUMMARY_COMPLETION_RESERVE", "3500")))
-CONTEXT_SUMMARY_TOOL_SCHEMA_RESERVE = max(0, int(os.getenv("CONTEXT_SUMMARY_TOOL_SCHEMA_RESERVE", "1500")))
-CONTEXT_SUMMARY_SAFETY_RESERVE = max(0, int(os.getenv("CONTEXT_SUMMARY_SAFETY_RESERVE", "1000")))
-CONTEXT_SUMMARY_IMAGE_RESERVE = max(1, int(os.getenv("CONTEXT_SUMMARY_IMAGE_RESERVE", "4096")))
-CONTEXT_SUMMARY_FAILURE_COOLDOWN = max(0.0, float(os.getenv("CONTEXT_SUMMARY_FAILURE_COOLDOWN", "300")))
-CONTEXT_SUMMARY_TIMEOUT_SECONDS = max(0.1, float(os.getenv("CONTEXT_SUMMARY_TIMEOUT_SECONDS", "8")))
-CONTEXT_SUMMARY_MAX_CONCURRENT = max(1, int(os.getenv("CONTEXT_SUMMARY_MAX_CONCURRENT", "1")))
+_model_budgets_raw = os.getenv("CONTEXT_SUMMARY_MODEL_BUDGETS", "{}").strip() or "{}"
+try:
+    CONTEXT_SUMMARY_MODEL_BUDGETS = json.loads(_model_budgets_raw)
+except json.JSONDecodeError as exc:
+    raise RuntimeError(
+        "无法启动：otowa.env 里的 CONTEXT_SUMMARY_MODEL_BUDGETS 不是合法 JSON。"
+    ) from exc
+if not isinstance(CONTEXT_SUMMARY_MODEL_BUDGETS, dict):
+    raise RuntimeError("无法启动：CONTEXT_SUMMARY_MODEL_BUDGETS 必须是 JSON 对象。")
+CONTEXT_SUMMARY_COMPLETION_RESERVE = max(1, _env_int("CONTEXT_SUMMARY_COMPLETION_RESERVE", "3500"))
+CONTEXT_SUMMARY_TOOL_SCHEMA_RESERVE = max(0, _env_int("CONTEXT_SUMMARY_TOOL_SCHEMA_RESERVE", "1500"))
+CONTEXT_SUMMARY_SAFETY_RESERVE = max(0, _env_int("CONTEXT_SUMMARY_SAFETY_RESERVE", "1000"))
+CONTEXT_SUMMARY_IMAGE_RESERVE = max(1, _env_int("CONTEXT_SUMMARY_IMAGE_RESERVE", "4096"))
+CONTEXT_SUMMARY_FAILURE_COOLDOWN = max(0.0, _env_float("CONTEXT_SUMMARY_FAILURE_COOLDOWN", "300"))
+CONTEXT_SUMMARY_TIMEOUT_SECONDS = max(0.1, _env_float("CONTEXT_SUMMARY_TIMEOUT_SECONDS", "8"))
+CONTEXT_SUMMARY_MAX_CONCURRENT = max(1, _env_int("CONTEXT_SUMMARY_MAX_CONCURRENT", "1"))
 
 # --- 并发 ---------------------------------------------------------------
 # 以前 WebSocket 循环逐条 await，一条 5-30 秒的模型调用会把**所有**会话一起
@@ -338,19 +384,19 @@ CONTEXT_SUMMARY_MAX_CONCURRENT = max(1, int(os.getenv("CONTEXT_SUMMARY_MAX_CONCU
 #                            两处共用同一个数：ws 分发层与回复闸门各封顶一次。
 #
 # 并发数不是越大越好：每个并发对应一条真实的模型请求，别超过供应商的 RPM 额度。
-MAX_CONCURRENT_REPLIES = max(1, int(os.getenv("MAX_CONCURRENT_REPLIES", "4")))
+MAX_CONCURRENT_REPLIES = max(1, _env_int("MAX_CONCURRENT_REPLIES", "4"))
 MAX_PENDING_PER_CONVERSATION = max(
-    1, int(os.getenv("MAX_PENDING_PER_CONVERSATION", "3"))
+    1, _env_int("MAX_PENDING_PER_CONVERSATION", "3")
 )
-MAX_INFLIGHT_EVENTS = max(1, int(os.getenv("MAX_INFLIGHT_EVENTS", "64")))
+MAX_INFLIGHT_EVENTS = max(1, _env_int("MAX_INFLIGHT_EVENTS", "64"))
 # 排队排过头的消息不再补答：模型卡住恢复后，回一条 10 分钟前的问题比不回更糟。
 # 0 = 不检查（旧行为）。判断依据是 OneBot 事件的 time 字段，缺失就不检查。
-MESSAGE_MAX_AGE_SECONDS = max(0, int(os.getenv("MESSAGE_MAX_AGE_SECONDS", "180")))
+MESSAGE_MAX_AGE_SECONDS = max(0, _env_int("MESSAGE_MAX_AGE_SECONDS", "180"))
 # 队列满时给用户的提示，同一会话在该秒数内最多一次，免得刷屏时提示本身变成刷屏。
 BUSY_NOTICE_COOLDOWN_SECONDS = max(
-    1.0, float(os.getenv("BUSY_NOTICE_COOLDOWN_SECONDS", "8"))
+    1.0, _env_float("BUSY_NOTICE_COOLDOWN_SECONDS", "8")
 )
-MAX_IMAGES_PER_MESSAGE = max(1, min(5, int(os.getenv("MAX_IMAGES_PER_MESSAGE", "3"))))
+MAX_IMAGES_PER_MESSAGE = max(1, min(5, _env_int("MAX_IMAGES_PER_MESSAGE", "3")))
 VISION_DETAIL = os.getenv("VISION_DETAIL", "low").strip().lower()
 if VISION_DETAIL not in {"low", "high", "original", "auto"}:
     VISION_DETAIL = "low"
@@ -368,7 +414,7 @@ WEBUI_ENABLED = os.getenv("WEBUI_ENABLED", "false").strip().lower() in {
 THINKING_SMART_MODE = os.getenv("THINKING_SMART_MODE", "true").strip().lower() in {
     "1", "true", "yes", "on"
 }
-THINKING_MIN_CHARS = max(1, int(os.getenv("THINKING_MIN_CHARS", "60")))
+THINKING_MIN_CHARS = max(1, _env_int("THINKING_MIN_CHARS", "60"))
 # 15 字太激进：30-50 字的消息会开思考却把预算烧在 reasoning 上答不出来。
 # 2026-10-27 盘点生产 11.9 天日志，6 次 length 空回复里有 3 次落在 30-50 字区间，
 # 另外 3 次是 200 字长文本（长文本该思考，靠 max_tokens 放宽解决，不靠这里）。
@@ -400,15 +446,15 @@ SAUCENAO_API_KEYS = tuple(
     key for key in (SAUCENAO_API_KEY, SAUCENAO_API_KEY_FALLBACK) if key
 )
 # 999 = 全部索引。要只搜某几类时可以填 dbmask（文档见 saucenao.com/tools）。
-SAUCENAO_DB = max(0, min(999, int(os.getenv("SAUCENAO_DB", "999"))))
+SAUCENAO_DB = max(0, min(999, _env_int("SAUCENAO_DB", "999")))
 # 低于这个相似度的结果 SauceNAO 直接不返回，省得群里刷一堆"看着像"的噪音。
-SAUCENAO_MIN_SIMILARITY = max(1, min(99, int(os.getenv("SAUCENAO_MIN_SIMILARITY", "60"))))
-SAUCENAO_MAX_RESULTS = max(1, min(10, int(os.getenv("SAUCENAO_MAX_RESULTS", "3"))))
+SAUCENAO_MIN_SIMILARITY = max(1, min(99, _env_int("SAUCENAO_MIN_SIMILARITY", "60")))
+SAUCENAO_MAX_RESULTS = max(1, min(10, _env_int("SAUCENAO_MAX_RESULTS", "3")))
 # 正常 1-3 秒；给 30 秒是为了容忍 SauceNAO 偶尔的排队，不是常态耗时。
-SAUCENAO_TIMEOUT_SECONDS = max(10, int(os.getenv("SAUCENAO_TIMEOUT_SECONDS", "30")))
-SAUCENAO_HOURLY_LIMIT = max(1, int(os.getenv("SAUCENAO_HOURLY_LIMIT", "6")))
+SAUCENAO_TIMEOUT_SECONDS = max(10, _env_int("SAUCENAO_TIMEOUT_SECONDS", "30"))
+SAUCENAO_HOURLY_LIMIT = max(1, _env_int("SAUCENAO_HOURLY_LIMIT", "6"))
 # 免费账号 100 次/天、30 秒 4 次。留出余量，别把额度边缘跑满导致有人被拒。
-SAUCENAO_DAILY_LIMIT = max(1, int(os.getenv("SAUCENAO_DAILY_LIMIT", "90")))
+SAUCENAO_DAILY_LIMIT = max(1, _env_int("SAUCENAO_DAILY_LIMIT", "90"))
 SAUCENAO_UNLIMITED_QQ = frozenset(
     entry
     for entry in re.split(
@@ -422,10 +468,10 @@ SAUCENAO_UNLIMITED_QQ = frozenset(
 #   STICKER_EXTRACT_MAX_IMAGES  一次最多发几张（QQ 一条消息可以连发好几个表情）
 #   STICKER_EXTRACT_MAX_MB      单张上限。收藏类动画表情实测能到 3.2 MB，别卡太小
 STICKER_EXTRACT_MAX_IMAGES = max(
-    1, min(10, int(os.getenv("STICKER_EXTRACT_MAX_IMAGES", "3")))
+    1, min(10, _env_int("STICKER_EXTRACT_MAX_IMAGES", "3"))
 )
 STICKER_EXTRACT_MAX_MB = max(
-    1, min(30, int(os.getenv("STICKER_EXTRACT_MAX_MB", "10")))
+    1, min(30, _env_int("STICKER_EXTRACT_MAX_MB", "10"))
 )
 
 # --- 成人向「热模式」（私聊限定，默认关闭）--------------------------------

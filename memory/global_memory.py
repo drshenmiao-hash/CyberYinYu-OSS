@@ -8,6 +8,7 @@ preferences. Group-specific background belongs in the group store instead.
 
 import json
 import logging
+import os
 import threading
 import uuid
 from datetime import date
@@ -86,10 +87,16 @@ def global_memory_context(path: Path = GLOBAL_MEMORY_FILE) -> str:
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    temporary.replace(path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _read_raw(path: Path) -> dict[str, Any] | None:
@@ -99,7 +106,13 @@ def _read_raw(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("读取全局记忆失败: path=%s error=%s", path, exc)
+        # 不写 str(exc)：JSONDecodeError 会带上文件片段，可能是聊天内容。
+        logger.warning(
+            "读取全局记忆失败: path=%s error=%s line=%s",
+            path.name,
+            type(exc).__name__,
+            getattr(exc, "lineno", "?"),
+        )
         return None
     if not isinstance(data, dict):
         return None
