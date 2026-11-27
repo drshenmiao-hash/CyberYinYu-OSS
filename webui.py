@@ -6,14 +6,16 @@
 安全边界刻意做窄：
 
 * 默认只接受回环地址（127.0.0.1 / ::1）。配置 `WEBUI_TOKEN` 后，控制台页面和数据
-  接口都需要 token。浏览器可通过 `?token=...` 进入，跨机访问可走 SSH 隧道。
+  接口都需要 token。浏览器第一次可用 `?token=...` 进入；服务端随即写下
+  HttpOnly cookie，之后的接口、日志流和图片不再把 token 放进 URL。跨机访问走 SSH 隧道。
 * 只认来源 IP 是不够的：恶意网页可以把域名重绑到 127.0.0.1，此时 remote 是回环、
   而 Host 仍是攻击者的域名（DNS rebinding）。所以每个请求都额外校验 Host，
   写接口还要求自定义头 `X-WebUI-Request`（跨源发不出来，等于 CSRF 防护）。
 * 文本只写 `personality/` 下白名单文件；表情上传另走专用接口，
   只接受解码通过的图片，并使用服务端生成的文件名。映射写入前备份到
   `data/_webui_backups/`，再原子替换。群记忆复用 GroupMemoryStore 的锁与校验。
-* 概览里的 key 只报「已配置 / 未配置」，不回显任何内容；日志按行原样给。
+* 概览里的 key 只报「已配置 / 未配置」，不回显任何内容。日志在送出前抹掉
+  密钥、Bearer 和 token 参数；没有日志文件时概览写「暂无数据」，不编造状态。
 
 注册失败不能拖死机器人：`bot.create_app()` 里是 try/except 包着调的。
 """
@@ -75,6 +77,8 @@ _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # 写接口必带的自定义头：跨源表单/图片发不出来（会先触发预检，而这里不应答 CORS），
 # 等于一层天然的 CSRF 防护。
 _CSRF_HEADER = "X-WebUI-Request"
+_COOKIE_NAME = "cyy_webui"
+_COOKIE_TTL = 12 * 60 * 60
 # 试聊排队上限：两路都在跑时第三路最多等这么久，超时给 429，别让人对着转圈。
 CHAT_SLOT_WAIT_SECONDS = 30.0
 # 只认自己生成的背景文件名，别的一律 404：这条正则同时挡住 ../ 和任意扩展名。
@@ -227,14 +231,54 @@ def _is_loopback(request: web.Request) -> bool:
     return (request.remote or "") in LOOPBACK
 
 
+def _session_value(token: str) -> str:
+    expires = int(time.time()) + _COOKIE_TTL
+    signed = hmac.new(token.encode(), str(expires).encode(), "sha256").hexdigest()
+    return f"{expires}.{signed}"
+
+
+def _cookie_ok(raw: str, token: str) -> bool:
+    expires_text, separator, signature = (raw or "").partition(".")
+    if not separator or not token:
+        return False
+    try:
+        expires = int(expires_text)
+    except ValueError:
+        return False
+    if expires < time.time():
+        return False
+    expected = hmac.new(token.encode(), expires_text.encode(), "sha256").hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
 def _authorized(request: web.Request) -> bool:
     if not _host_ok(request):
         # Host 不是本机名 —— 浏览器被 DNS rebinding 指过来的典型特征。
         return False
     if not WEBUI_TOKEN:
         return _is_loopback(request)
-    supplied = request.headers.get("X-WebUI-Token") or request.query.get("token") or ""
-    return bool(supplied) and hmac.compare_digest(supplied, WEBUI_TOKEN)
+    header = request.headers.get("X-WebUI-Token") or ""
+    query = request.query.get("token") or ""
+    if header and hmac.compare_digest(header, WEBUI_TOKEN):
+        return True
+    if query and hmac.compare_digest(query, WEBUI_TOKEN):
+        return True
+    return _cookie_ok(request.cookies.get(_COOKIE_NAME, ""), WEBUI_TOKEN)
+
+
+def _remember_session(response: web.StreamResponse) -> web.StreamResponse:
+    """签发短期 cookie。值是过期时间的签名，不是 token 本身。"""
+    if not WEBUI_TOKEN or not isinstance(response, web.Response):
+        return response
+    response.set_cookie(
+        _COOKIE_NAME,
+        _session_value(WEBUI_TOKEN),
+        max_age=_COOKIE_TTL,
+        httponly=True,
+        samesite="Strict",
+        path="/admin",
+    )
+    return response
 
 
 def _guard(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
@@ -255,7 +299,7 @@ def _guard(handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
                 {"ok": False, "error": f"缺少写操作标识头 {_CSRF_HEADER}"}, status=403
             )
         try:
-            return await handler(request)
+            return _remember_session(await handler(request))
         except _BadRequest as exc:
             return web.json_response({"ok": False, "error": exc.message}, status=400)
         except web.HTTPException:
@@ -305,11 +349,13 @@ async def _page(request: web.Request) -> web.StreamResponse:
     index = STATIC_DIR / "index.html"
     if not index.is_file():
         return web.Response(text="缺少 webui/index.html", status=500)
-    return web.Response(
-        body=index.read_bytes(),
-        content_type="text/html",
-        charset="utf-8",
-        headers={"Cache-Control": "no-store"},
+    return _remember_session(
+        web.Response(
+            body=index.read_bytes(),
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
     )
 
 
@@ -539,6 +585,8 @@ async def api_overview(request: web.Request) -> web.StreamResponse:
             "limits": _limits(cfg),
             "persona": await asyncio.to_thread(_persona_stats, cfg),
             "log_file": _display_path(_log_path()) if _log_path() else None,
+            "recent_errors": await asyncio.to_thread(_recent_problems),
+            "recent_errors_available": _log_path() is not None,
         }
     )
 
@@ -569,16 +617,55 @@ def _log_path() -> Path | None:
     return None
 
 
+_SECRET_LINE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_\-]{6,})"
+    r"|(bearer\s+)[A-Za-z0-9._\-]{6,}"
+    r"|(token=)[^&\s]+"
+    r"|((?:api[_-]?key|secret|password)\s*[=:]\s*)\S+"
+)
+
+
+def _redact_text(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match.group(1):
+            return "sk-***"
+        if match.group(2):
+            return match.group(2) + "***"
+        if match.group(3):
+            return "token=***"
+        return (match.group(4) or "") + "***"
+
+    return _SECRET_LINE.sub(replace, text)
+
+
 def _log_item(raw: str) -> dict[str, str]:
     match = _LOG_RE.match(raw)
     if match:
-        return {
+        item = {
             "t": f"{match.group(1)} {match.group(2)}",
             "level": match.group(3),
             "msg": match.group(4),
         }
-    level = "TRACE" if raw.startswith(_TRACEBACK_START) else ""
-    return {"t": "", "level": level, "msg": raw}
+    else:
+        level = "TRACE" if raw.startswith(_TRACEBACK_START) else ""
+        item = {"t": "", "level": level, "msg": raw}
+    item["msg"] = _redact_text(item["msg"])
+    return item
+
+
+def _recent_problems(limit: int = 6) -> list[dict[str, str]]:
+    path = _log_path()
+    if path is None:
+        return []
+    found: list[dict[str, str]] = []
+    for line in reversed(_tail_lines(path, 400)):
+        item = _log_item(line)
+        if item["level"] in {"WARNING", "ERROR", "CRITICAL"}:
+            found.append(item)
+            if len(found) >= limit:
+                break
+    found.reverse()
+    return found
 
 
 def _tail_lines(path: Path, wanted: int, max_bytes: int = 512 * 1024) -> list[str]:
@@ -799,6 +886,16 @@ async def api_memory_index(request: web.Request) -> web.StreamResponse:
     for path in GROUPS_DIR.glob("*.json"):
         data = _read_json(path)
         if not isinstance(data, dict):
+            groups.append(
+                {
+                    "group_id": path.stem,
+                    "group_name": "",
+                    "count": None,
+                    "enabled": None,
+                    "latest": "",
+                    "unreadable": True,
+                }
+            )
             continue
         memories = data.get("memories") or []
         latest = ""
@@ -812,16 +909,21 @@ async def api_memory_index(request: web.Request) -> web.StreamResponse:
                 "count": len(memories),
                 "enabled": data.get("memory_enabled") is not False,
                 "latest": latest,
+                "unreadable": False,
             }
         )
-    groups.sort(key=lambda row: (-row["count"], row["group_id"]))
+    groups.sort(key=lambda row: (-(row["count"] or 0), row["group_id"]))
 
-    global_entries = (_read_json(ROOT / "memory" / "global.json") or {}).get("entries") or []
+    global_path = ROOT / "memory" / "global.json"
+    global_raw = _read_json(global_path) if global_path.is_file() else {}
+    global_unreadable = global_path.is_file() and not isinstance(global_raw, dict)
+    global_entries = [] if global_unreadable else (global_raw or {}).get("entries") or []
     memes = (_read_json(ROOT / "memory" / "memes.json") or {}).get("entries") or []
     return _json(
         {
             "ok": True,
             "groups": groups,
+            "global_unreadable": global_unreadable,
             "global_entries": global_entries,
             "memes": [
                 {
@@ -846,7 +948,16 @@ async def api_memory_group(request: web.Request) -> web.StreamResponse:
     path = GROUPS_DIR / f"{group_id}.json"
     if not path.is_file() or path.parent != GROUPS_DIR:
         return _json({"ok": False, "error": "没有这个群"}, status=404)
-    data = _read_json(path) or {}
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        return _json(
+            {
+                "ok": False,
+                "unreadable": True,
+                "error": "这个群的记忆文件损坏或暂时读不了。原文件还在，没有被清空。",
+            },
+            status=409,
+        )
     categories = {
         "group_context": "群背景",
         "shared_context": "共同背景",
@@ -890,11 +1001,29 @@ async def api_memory_group(request: web.Request) -> web.StreamResponse:
 #   2. 全局事实走 memory.global_memory 的锁 + 原子替换；
 #   3. 校验（分类白名单、字数、隐私词、主语必须锚 QQ号）在存储层做一次，
 #      控制台只负责把「为什么被拒」原样显示出来。
+def _refuse_damaged_group(group_id: str) -> web.StreamResponse | None:
+    """控制台读到坏档就停手。不能接着调存储层，否则坏档会被换走。"""
+    if not re.fullmatch(r"\d+", group_id):
+        return _json({"ok": False, "error": "群号不合法"}, status=400)
+    path = GROUPS_DIR / f"{group_id}.json"
+    if not path.is_file() or path.parent != GROUPS_DIR:
+        return None
+    if isinstance(_read_json(path), dict):
+        return None
+    return _json(
+        {"ok": False, "error": "记忆文件损坏，已停止写入，原文件没有被清空。"},
+        status=409,
+    )
+
+
 async def api_memory_upsert(request: web.Request) -> web.StreamResponse:
     store = _CTX.get("group_memory")
     if store is None:
         return _json({"ok": False, "error": "bot 没有注入 group_memory"}, status=501)
     group_id = request.match_info["group_id"]
+    blocked = _refuse_damaged_group(group_id)
+    if blocked is not None:
+        return blocked
     body = await _json_body(request)
     ok, message = store.upsert_entry(
         group_id,
@@ -914,6 +1043,9 @@ async def api_memory_delete(request: web.Request) -> web.StreamResponse:
     if store is None:
         return _json({"ok": False, "error": "bot 没有注入 group_memory"}, status=501)
     group_id = request.match_info["group_id"]
+    blocked = _refuse_damaged_group(group_id)
+    if blocked is not None:
+        return blocked
     entry_id = request.match_info["entry_id"]
     ok, message = store.delete_entry(group_id, entry_id)
     logger.info("控制台删群记忆 group=%s id=%s ok=%s", group_id, entry_id, ok)
@@ -928,6 +1060,9 @@ async def api_memory_toggle(request: web.Request) -> web.StreamResponse:
     if store is None:
         return _json({"ok": False, "error": "bot 没有注入 group_memory"}, status=501)
     group_id = request.match_info["group_id"]
+    blocked = _refuse_damaged_group(group_id)
+    if blocked is not None:
+        return blocked
     body = await _json_body(request)
     enabled = bool(body.get("enabled"))
     ok, changed = store.set_memory_enabled(
@@ -1929,8 +2064,8 @@ async def api_chat(request: web.Request) -> web.StreamResponse:
             },
             status=429,
         )
-    try:
-        answer = await ask(
+    task = asyncio.create_task(
+        ask(
             message,
             history,
             None,
@@ -1942,6 +2077,19 @@ async def api_chat(request: web.Request) -> web.StreamResponse:
             memory_off=memory_off,
             heat_mode=heat,
         )
+    )
+    try:
+        while not task.done():
+            transport = request.transport
+            if transport is None or transport.is_closing():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                return _json({"ok": False, "error": "已取消", "cancelled": True})
+            await asyncio.wait({task}, timeout=0.25)
+        answer = task.result()
     except Exception:
         logger.exception("试聊调用模型失败")
         return _json({"ok": False, "error": "模型调用失败，详情见服务端日志"}, status=502)
@@ -1966,5 +2114,7 @@ async def api_chat(request: web.Request) -> web.StreamResponse:
             "chars": len(answer),
             "memory_injected": bool(memory_context),
             "heat": heat,
+            "model": str(_num(_cfg(), "AI_MODEL", "") or "未知"),
+            "usage": None,
         }
     )

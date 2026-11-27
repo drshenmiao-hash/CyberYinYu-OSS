@@ -24,8 +24,8 @@ const ICONS = {
 const icon = (name) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
 
-/* token 从 URL 读一次就搬进 sessionStorage，并把地址栏里的那份清掉：
-   URL 会进浏览器历史、Referer 和代理日志，token 不该待在那里。 */
+/* token 只在第一次打开页面时出现在地址栏。页面响应会写下 HttpOnly cookie，
+   随后地址栏里的那份立刻清掉。接口、日志流和图片都不再把 token 拼进 URL。 */
 const TOKEN = (() => {
   const fromUrl = new URLSearchParams(location.search).get('token') || '';
   if (fromUrl) {
@@ -39,8 +39,7 @@ const TOKEN = (() => {
   }
   try { return sessionStorage.getItem('cyy_webui_token') || ''; } catch (e) { return ''; }
 })();
-const withToken = (url) =>
-  TOKEN ? url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : url;
+const withToken = (url) => url;
 /* 写接口必须带的自定义头。跨源页面带不出来（预检会先被拒），服务端靠它挡 CSRF。 */
 const CSRF_HEADERS = { 'X-WebUI-Request': '1' };
 const authHeaders = (extra = {}) => ({ ...CSRF_HEADERS, ...(TOKEN ? { 'X-WebUI-Token': TOKEN } : {}), ...extra });
@@ -188,7 +187,7 @@ async function route(force = false) {
     cleanup = typeof fn === 'function' ? fn : null;
     $('#sync-note').textContent = `同步于 ${nowTime()}`;
   } catch (err) {    view.innerHTML = `<div class="error-box">加载失败：${esc(err.message)}<br><br>
-      如果是 403，说明面板不是从本机打开的；远程访问请配 <code>WEBUI_TOKEN</code> 并在地址后加 <code>?token=</code>。</div>`;
+      如果是 403，请从本机打开，或使用带一次 <code>?token=</code> 的地址。进入后 token 会离开地址栏。</div>`;
   }
 }
 
@@ -226,11 +225,16 @@ function kvRow(k, vHtml, mono = true) {
   return `<div class="kv-row"><span class="kv-k">${esc(k)}</span><span class="kv-v ${mono ? '' : 'wide'}">${vHtml}</span></div>`;
 }
 
+function knownCount(obj, key) {
+  if (!obj || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] == null) return '未知';
+  return fmtNum(obj[key]);
+}
+
 function overviewHtml(d) {
   const diag = d.diagnostics || {};
   const con = d.concurrency || {};
   const tokens = d.token_usage || {};
-  const pct = con.limit ? Math.min(100, Math.round((con.active / con.limit) * 100)) : 0;
+  const pct = con.limit ? Math.min(100, Math.round(((con.active || 0) / con.limit) * 100)) : 0;
   return `
   <section class="overview-hero" aria-label="运行摘要">
     <div class="hero-mark">${icon('overview')}</div>
@@ -246,13 +250,13 @@ function overviewHtml(d) {
   <div class="stat-grid">
     <div class="stat" data-tone="violet">
       <div class="stat-top"><div class="stat-label">已处理消息</div><div class="stat-icon">${icon('chat')}</div></div>
-      <div class="stat-value" id="s-msgs">${fmtNum(diag.messages_processed)}</div>
-      <div class="stat-note" id="s-msgs-note">收到事件 ${fmtNum(diag.events_received)} · 丢弃 ${fmtNum(diag.events_dropped)}</div>
+      <div class="stat-value" id="s-msgs">${knownCount(diag, 'messages_processed')}</div>
+      <div class="stat-note" id="s-msgs-note">收到事件 ${knownCount(diag, 'events_received')} · 丢弃 ${knownCount(diag, 'events_dropped')}</div>
     </div>
     <div class="stat" data-tone="cyan">
       <div class="stat-top"><div class="stat-label">异常 / 丢弃</div><div class="stat-icon">${icon('logs')}</div></div>
-      <div class="stat-value" id="s-dropped">${fmtNum(diag.events_dropped)}</div>
-      <div class="stat-note" id="s-dropped-note">取消 ${fmtNum(con.cancelled)} · 队列丢弃 ${fmtNum(con.dropped)}</div>
+      <div class="stat-value" id="s-dropped">${knownCount(diag, 'events_dropped')}</div>
+      <div class="stat-note" id="s-dropped-note">取消 ${knownCount(con, 'cancelled')} · 队列丢弃 ${knownCount(con, 'dropped')}</div>
     </div>
     <div class="stat" data-tone="green">
       <div class="stat-top"><div class="stat-label">已运行</div><div class="stat-icon">${icon('sun')}</div></div>
@@ -273,11 +277,11 @@ function overviewHtml(d) {
         <div class="meter-caption"><span>CONCURRENCY LOAD</span><span id="m-pct">${pct}%</span></div>
         <div class="meter"><div class="meter-fill" id="m-fill" style="width:${pct}%"></div></div>
         <div class="kv" style="margin-top:12px">
-          ${kvRow('正在等模型的会话', `<span id="k-active">${con.active ?? 0}</span> / ${con.limit ?? '-'}`)}
-          ${kvRow('队列中', `<span id="k-waiting">${con.waiting ?? 0}</span>`)}
-          ${kvRow('峰值并发', `<span id="k-peak">${con.peak_active ?? 0}</span>`)}
-          ${kvRow('活跃会话数', `<span id="k-convs">${con.conversations ?? 0}</span>`)}
-          ${kvRow('完成 / 取消 / 丢弃', `<span id="k-done">${fmtNum(con.completed)}</span> / ${fmtNum(con.cancelled)} / ${fmtNum(con.dropped)}`)}
+          ${kvRow('正在等模型的会话', `<span id="k-active">${knownCount(con, 'active')}</span> / ${knownCount(con, 'limit')}`)}
+          ${kvRow('队列中', `<span id="k-waiting">${knownCount(con, 'waiting')}</span>`)}
+          ${kvRow('峰值并发', `<span id="k-peak">${knownCount(con, 'peak_active')}</span>`)}
+          ${kvRow('活跃会话数', `<span id="k-convs">${knownCount(con, 'conversations')}</span>`)}
+          ${kvRow('完成 / 取消 / 丢弃', `<span id="k-done">${knownCount(con, 'completed')} / ${knownCount(con, 'cancelled')} / ${knownCount(con, 'dropped')}</span>`)}
         </div>
       </div>
     </div>
@@ -303,7 +307,7 @@ function overviewHtml(d) {
     <div class="card-head"><div class="card-title">功能开关 <small>取自 otowa.env，改配置要重启服务</small></div></div>
     <div class="card-body">
       <div class="chips">
-        ${d.features
+        ${(d.features || [])
           .map(
             (f) => `<div class="chip ${f.on ? 'on' : 'off'}"><i class="led"></i>
               <div><div class="chip-name">${esc(f.label)}</div><div class="chip-note">${f.on ? esc(f.note) : '已关闭'}</div></div></div>`
@@ -317,7 +321,7 @@ function overviewHtml(d) {
     <div class="card">
       <div class="card-head"><div class="card-title">运行参数</div></div>
       <div class="card-body"><div class="kv">
-        ${d.limits.map((row) => kvRow(row.label, esc(row.value))).join('')}
+        ${(d.limits || []).map((row) => kvRow(row.label, esc(row.value))).join('')}
       </div></div>
     </div>
     <div class="card">
@@ -333,15 +337,30 @@ function overviewHtml(d) {
     <div class="card">
       <div class="card-head"><div class="card-title">事件计数</div></div>
       <div class="card-body"><div class="kv">
-        ${kvRow('收到事件', fmtNum(diag.events_received))}
-        ${kvRow('处理消息', fmtNum(diag.messages_processed))}
-        ${kvRow('回复机器人', fmtNum(diag.reply_to_bot_received))}
-        ${kvRow('戳一戳', `${fmtNum(diag.pokes_replied)} / ${fmtNum(diag.pokes_received)}（回复/收到）`)}
-        ${kvRow('丢弃事件', fmtNum(diag.events_dropped))}
-        ${kvRow('最近事件', esc(diag.last_event_type || '—'))}
+        ${kvRow('收到事件', knownCount(diag, 'events_received'))}
+        ${kvRow('处理消息', knownCount(diag, 'messages_processed'))}
+        ${kvRow('回复机器人', knownCount(diag, 'reply_to_bot_received'))}
+        ${kvRow('戳一戳', `${knownCount(diag, 'pokes_replied')} / ${knownCount(diag, 'pokes_received')}（回复/收到）`)}
+        ${kvRow('丢弃事件', knownCount(diag, 'events_dropped'))}
+        ${kvRow('最近事件', esc(diag.last_event_type || '暂无数据'))}
       </div></div>
     </div>
+  </div>
+  <div class="card" style="margin-top:16px">
+    <div class="card-head"><div class="card-title">最近的警告和错误 <small>来自日志尾部，已去掉密钥</small></div></div>
+    <div class="card-body tight" id="recent-errors">${recentErrorsHtml(d)}</div>
   </div>`;
+}
+
+function recentErrorsHtml(d) {
+  if (!d.recent_errors_available) return '<div class="empty">暂无数据：还没有日志文件。</div>';
+  const problems = d.recent_errors || [];
+  if (!problems.length) return '<div class="empty">日志尾部没有警告或错误。</div>';
+  return problems.map((item) => `<div class="problem-row">
+    <span class="log-lv ${esc(item.level)}">${esc(item.level)}</span>
+    <span class="mono dim">${esc(item.t || '时间未知')}</span>
+    <span>${esc(item.msg)}</span>
+  </div>`).join('');
 }
 
 function paintOverview(d) {
@@ -350,26 +369,28 @@ function paintOverview(d) {
   const tokens = d.token_usage || {};
   const set = (id, val) => { const n = document.getElementById(id); if (n) n.textContent = val; };
   const setHtml = (id, html) => { const n = document.getElementById(id); if (n) n.innerHTML = html; };
-  set('s-msgs', fmtNum(diag.messages_processed));
-  set('s-msgs-note', `收到事件 ${fmtNum(diag.events_received)} · 丢弃 ${fmtNum(diag.events_dropped)}`);
-  set('s-dropped', fmtNum(diag.events_dropped));
-  set('s-dropped-note', `取消 ${fmtNum(con.cancelled)} · 队列丢弃 ${fmtNum(con.dropped)}`);
+  set('s-msgs', knownCount(diag, 'messages_processed'));
+  set('s-msgs-note', `收到事件 ${knownCount(diag, 'events_received')} · 丢弃 ${knownCount(diag, 'events_dropped')}`);
+  set('s-dropped', knownCount(diag, 'events_dropped'));
+  set('s-dropped-note', `取消 ${knownCount(con, 'cancelled')} · 队列丢弃 ${knownCount(con, 'dropped')}`);
   set('s-uptime', fmtDuration(d.uptime_seconds));
   set('s-tokens', usageMetric(tokens, 'total_tokens'));
   set('s-tokens-note', `输入 ${usageMetric(tokens, 'prompt_tokens')} · 输出 ${usageMetric(tokens, 'completion_tokens')}`);
   set('k-token-calls', usageMetric(tokens, 'calls'));
   set('k-token-reasoning', usageMetric(tokens, 'reasoning_tokens'));
   set('k-token-last', tokens.error || `缺失 ${usageMetric(tokens, 'usage_missing')} · 部分 ${usageMetric(tokens, 'usage_partial')}`);
-  set('k-active', con.active ?? 0);
-  set('k-waiting', con.waiting ?? 0);
-  set('k-peak', con.peak_active ?? 0);
-  set('k-convs', con.conversations ?? 0);
-  set('k-done', `${fmtNum(con.completed)} / ${fmtNum(con.cancelled)} / ${fmtNum(con.dropped)}`);
+  set('k-active', knownCount(con, 'active'));
+  set('k-waiting', knownCount(con, 'waiting'));
+  set('k-peak', knownCount(con, 'peak_active'));
+  set('k-convs', knownCount(con, 'conversations'));
+  set('k-done', `${knownCount(con, 'completed')} / ${knownCount(con, 'cancelled')} / ${knownCount(con, 'dropped')}`);
   const pct = con.limit ? Math.min(100, Math.round((con.active / con.limit) * 100)) : 0;
   const fill = document.getElementById('m-fill');
   if (fill) fill.style.width = `${pct}%`;
   set('m-pct', `${pct}%`);
   set('hero-title', d.ws.connected ? 'NapCat 已连接' : 'NapCat 未连接');
+  const problems = document.getElementById('recent-errors');
+  if (problems) problems.innerHTML = recentErrorsHtml(d);
   $('#sync-note').textContent = `同步于 ${nowTime()}`;
 }
 
@@ -419,7 +440,23 @@ function usageHtml(data) {
     </div>
     <div class="usage-grid">${usageTable('按模型', '配置模型标识；相同标识跨通道合并', data.models, [...columns, 'prompt_tokens', 'completion_tokens', 'reasoning_tokens', 'images'], [...labels, '输入', '输出', '推理子集', '生成图片'])}</div>
     <div class="usage-grid">${usageTable('按功能', '模型调用归因，图像 Token 已纳入', data.operations, [...columns, 'images'], [...labels, '生成图片'])}</div>
-    ${usageTable('工具调用', '独立 usage；未知状态不记成功；图片数是实际搜索结果张数', data.tools, ['calls', 'success', 'failed', 'cancelled', 'unknown', 'unobserved', 'rejected', 'total_tokens', 'usage_missing', 'usage_partial', 'usage_not_applicable', 'images'], ['实际调用', '成功', '失败', '取消', '未知', '不可观测', '本地拒绝', '独立 Token', '缺失', '部分', '不适用', '结果图片'])}`;
+    ${usageTable('工具调用', '独立 usage；未知状态不记成功；图片数是实际搜索结果张数', data.tools, ['calls', 'success', 'failed', 'cancelled', 'unknown', 'unobserved', 'rejected', 'total_tokens', 'usage_missing', 'usage_partial', 'usage_not_applicable', 'images'], ['实际调用', '成功', '失败', '取消', '未知', '不可观测', '本地拒绝', '独立 Token', '缺失', '部分', '不适用', '结果图片'])}
+    ${usageTrend(data)}`;
+}
+
+function usageTrend(data) {
+  const days = data.daily || [];
+  if (!days.length) return '';
+  const peak = Math.max(1, ...days.map((day) => day.calls || 0));
+  const bars = days.map((day) => {
+    const height = Math.max(2, Math.round(((day.calls || 0) / peak) * 72));
+    const token = !day.calls ? '无调用' : (!day.tokens_complete || day.tokens == null ? 'Token 未知' : `${fmtNum(day.tokens)} Token`);
+    return `<div class="trend-col" title="${esc(day.day)} · ${day.calls} 次 · 失败 ${day.failed} · ${token}">
+      <i style="height:${height}px"></i><span>${esc(day.day.slice(5))}</span></div>`;
+  }).join('');
+  return `<div class="card" style="margin-top:16px"><div class="card-head"><div class="card-title">近 14 天调用 <small>本地记录，不是官方账单</small></div></div>
+    <div class="card-body"><div class="trend">${bars}</div>
+    <div class="field-hint">${esc(data.billing_note || '没有回传的 Token 不会被算成 0。')}</div></div></div>`;
 }
 async function mountUsage(root) {
   const routeVersion = route.version;
@@ -494,11 +531,12 @@ async function mountChat(root) {
           <div class="empty-orbit">${icon('chat')}</div>
           <b>输入试聊消息</b><br>
           线上同一套人格、记忆和工具，只是不经过 QQ；群聊场景会注入该群的长期记忆。<br>
-          <span class="dim">Enter 发送 · Shift + Enter 换行 · 每次调用都真实计费</span>
+          <span class="dim">Enter 发送 · Shift + Enter 换行。发送会调用真实模型并可能产生费用，不会写入 QQ 会话。</span>
         </div>
       </div>
       <div class="composer">
         <textarea class="input" id="c-input" rows="1" placeholder="说点什么…（Enter 发送 / Shift+Enter 换行）"></textarea>
+        <button class="btn ghost" id="c-cancel" type="button" disabled>取消</button>
         <button class="btn primary" id="c-send" type="button">发送</button>
       </div>
     </div>`;
@@ -506,6 +544,8 @@ async function mountChat(root) {
   const log = $('#chat-log', root);
   const input = $('#c-input', root);
   const sendBtn = $('#c-send', root);
+  const cancelBtn = $('#c-cancel', root);
+  let controller = null;
 
   $('#c-mode', root).value = settings.mode;
   $('#c-group', root).value = settings.group_id;
@@ -545,6 +585,8 @@ async function mountChat(root) {
       return parts.join('');
     });
     const meta = [
+      data.model ? `模型 ${data.model}` : '模型未知',
+      data.usage == null ? 'Token 未知' : `Token ${data.usage.total_tokens ?? '未知'}`,
       `${data.elapsed}s`,
       `${data.chars} 字`,
       `${(data.segments || []).length} 段`,
@@ -602,6 +644,8 @@ async function mountChat(root) {
     }
     busy = true;
     sendBtn.disabled = true;
+    cancelBtn.disabled = false;
+    controller = new AbortController();
     input.value = '';
     input.style.height = 'auto';
     // 历史要在把本条塞进 items 之前截下来，否则这句话会在上下文里出现两次。
@@ -615,6 +659,7 @@ async function mountChat(root) {
     try {
       const data = await api('/admin/api/chat', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
           message: text,
           history,
@@ -628,13 +673,17 @@ async function mountChat(root) {
       appendBot(data);
     } catch (err) {
       $('#typing')?.remove();
-      appendError(err.message);
+      appendError(err.name === 'AbortError' ? '已取消。若模型已经开始生成，服务商仍可能计费。' : err.message);
     } finally {
       busy = false;
+      controller = null;
       sendBtn.disabled = false;
+      cancelBtn.disabled = true;
       input.focus();
     }
   };
+
+  cancelBtn.addEventListener('click', () => controller?.abort());
 
   sendBtn.addEventListener('click', send);
   input.addEventListener('keydown', (ev) => {
@@ -656,7 +705,7 @@ async function mountChat(root) {
   });
   $('#c-mode', root).dispatchEvent(new Event('change'));
   input.focus();
-  return () => { busy = false; };
+  return () => { busy = false; controller?.abort(); };
 }
 
 /* ------------------------------------------------------------------ 提示词 */
@@ -684,7 +733,7 @@ async function mountPrompt(root) {
       </div>
       <pre class="prompt-box" id="p-box">点「生成」看看模型这一轮读到的东西。</pre>
       <div class="editor-foot">
-        <span id="p-note">提示词 = BASE_PROMPT + style.txt + 全局事实 + 群记忆（+ 热模式）。它必须逐字节稳定，前缀缓存才命中。</span>
+        <span id="p-note">来源是本地拼接：基础人格 + style.txt + 全局事实 + 群记忆（+ 热模式）。预览不会请求模型。</span>
         <span class="spacer"></span>
         <button class="btn ghost small" id="p-copy" type="button">复制全文</button>
       </div>
@@ -767,9 +816,11 @@ async function mountPersona(root) {
       <div class="editor-foot">
         <span id="pf-state">${file.exists ? '已加载' : '文件不存在，保存会新建'} · 保存时自动备份到 ${esc(data.backup_dir)}/</span>
         <span class="spacer"></span>
+        <button class="btn ghost small" id="pf-diff" type="button">查看差异</button>
         <button class="btn ghost small" id="pf-reload" type="button">撤销修改</button>
         <button class="btn primary small" id="pf-save" type="button">保存</button>
-      </div>`;
+      </div>
+      <div class="diff-box" id="pf-diff-box" hidden></div>`;
     const text = $('#pf-text', editor);
     text.value = file.content;
     text.addEventListener('input', () => {
@@ -778,6 +829,20 @@ async function mountPersona(root) {
       $('#pf-state', editor).innerHTML = '<span class="dirty-dot">●</span> 有未保存的修改';
     });
     $('#pf-reload', editor).addEventListener('click', () => open(activeKey));
+    $('#pf-diff', editor).addEventListener('click', () => {
+      const box = $('#pf-diff-box', editor);
+      const before = String(file.content || '').split('\n');
+      const after = text.value.split('\n');
+      const rows = [];
+      const count = Math.max(before.length, after.length);
+      for (let i = 0; i < count && rows.length < 80; i += 1) {
+        if (before[i] === after[i]) continue;
+        if (before[i] !== undefined) rows.push(`<div class="del">- ${esc(before[i])}</div>`);
+        if (after[i] !== undefined) rows.push(`<div class="add">+ ${esc(after[i])}</div>`);
+      }
+      box.hidden = false;
+      box.innerHTML = rows.length ? rows.join('') : '<div class="dim">和已保存内容一致。这只比较文本，不会请求模型。</div>';
+    });
     $('#pf-save', editor).addEventListener('click', async () => {
       const btn = $('#pf-save', editor);
       btn.disabled = true;
@@ -1064,8 +1129,12 @@ async function mountMemory(root) {
   const renderDetail = () => {
     const box = document.getElementById('m-detail');
     if (!box) return;
-    if (!selected) { box.innerHTML = '<div class="loading">还没有群记忆文件</div>'; return; }
+    if (!selected) { box.innerHTML = '<div class="empty">还没有群记忆文件</div>'; return; }
     if (!detail) { box.innerHTML = '<div class="loading">读取中…</div>'; return; }
+    if (detail.error) {
+      box.innerHTML = `<div class="error-box">${esc(detail.error)}<br>原文件没有被清空，这里也不会把它显示成空白记忆。</div>`;
+      return;
+    }
 
     const activeCategory = editing ? memCategory(editing.category) : MEM_CATEGORIES[0];
     const form = editing ? `
@@ -1162,6 +1231,7 @@ async function mountMemory(root) {
 
   const renderGroups = () => {
     body.innerHTML = `
+      ${data.global_unreadable ? '<div class="error-box">全局记忆文件损坏，原文件没有被清空，下面不会把它显示成空列表。</div>' : ''}
       <div class="memory-layout">
         <aside class="memory-index" aria-label="群记忆导航">
           <div class="memory-index-head">
@@ -1187,8 +1257,8 @@ async function mountMemory(root) {
                 ${groups.length ? groups.map((g) => `
                   <tr class="clickable ${g.group_id === selected ? 'selected' : ''}" data-gid="${esc(g.group_id)}" data-search="${esc((g.group_id + ' ' + (g.group_name || '')).toLowerCase())}">
                     <td><div class="memory-group-id mono">${esc(g.group_id)}</div><div class="memory-group-name">${g.group_name ? esc(g.group_name) : '未命名群'}</div></td>
-                    <td><span class="num-badge ${g.count ? 'hot' : ''}">${g.count}</span></td>
-                    <td><span class="memory-group-state ${g.enabled ? '' : 'off'}">${g.enabled ? '开启' : '关闭'}</span></td>
+                    <td><span class="num-badge ${g.count ? 'hot' : ''}">${g.unreadable ? '读失败' : g.count}</span></td>
+                    <td><span class="memory-group-state ${g.enabled ? '' : 'off'}">${g.unreadable ? '文件损坏，未清空' : (g.enabled ? '开启' : '关闭')}</span></td>
                     <td class="mono dim">${esc(g.latest || '—')}</td>
                   </tr>`).join('') : '<tr><td colspan="4" class="empty">还没有任何群记忆文件</td></tr>'}
               </tbody>
@@ -2038,6 +2108,8 @@ async function mountLogs(root) {
         <input class="input" id="l-q" placeholder="搜索关键字…">
         <label class="check"><input type="checkbox" id="l-auto" checked> 自动滚动</label>
         <span class="spacer"></span>
+        <button class="btn ghost small" id="l-copy" type="button">复制可见</button>
+        <button class="btn ghost small" id="l-err" type="button">定位错误</button>
         <span class="editor-path" id="l-stat">连接中…</span>
         <button class="btn ghost small" id="l-pause" type="button">暂停</button>
         <button class="btn ghost small" id="l-clear" type="button">清屏</button>
@@ -2117,6 +2189,23 @@ async function mountLogs(root) {
   $('#l-level', root).addEventListener('change', redraw);
   $('#l-q', root).addEventListener('input', () => { clearTimeout(route._qTimer); route._qTimer = setTimeout(redraw, 160); });
   $('#l-clear', root).addEventListener('click', () => { lines.length = 0; box.innerHTML = ''; });
+  $('#l-copy', root).addEventListener('click', async () => {
+    const text = [...box.querySelectorAll('.log-line')].map((node) => node.innerText).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(text ? '已复制当前可见日志' : '没有可复制的日志', text ? 'ok' : 'err');
+    } catch (err) {
+      toast('浏览器没有允许复制', 'err');
+    }
+  });
+  let errorCursor = 0;
+  $('#l-err', root).addEventListener('click', () => {
+    const nodes = [...box.querySelectorAll('.log-line.err, .log-line.warn')];
+    if (!nodes.length) { toast('当前视图里没有警告或错误', 'err'); return; }
+    const node = nodes[errorCursor % nodes.length];
+    errorCursor += 1;
+    node.scrollIntoView({ block: 'center' });
+  });
   $('#l-pause', root).addEventListener('click', (ev) => {
     paused = !paused;
     if (paused) {

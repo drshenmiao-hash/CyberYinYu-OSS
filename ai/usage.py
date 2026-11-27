@@ -224,6 +224,17 @@ def snapshot(period="all") -> dict[str, Any]:
                 SUM(completion_tokens) AS completion_tokens, SUM(total_tokens) AS total_tokens,
                 SUM(reasoning_tokens) AS reasoning_tokens, SUM(images) AS images
                 FROM usage_events WHERE at>=? GROUP BY kind,name,operation,status,usage_state""", (since,)).fetchall()
+            chart_since = (start - timedelta(days=13)).timestamp()
+            daily_rows = conn.execute(
+                """SELECT date(at, 'unixepoch', 'localtime') AS day,
+                    SUM(CASE WHEN status NOT IN ('rejected', 'unobserved') THEN 1 ELSE 0 END) AS calls,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                    SUM(total_tokens) AS tokens,
+                    SUM(CASE WHEN status NOT IN ('rejected', 'unobserved')
+                             AND usage_state = 'missing' THEN 1 ELSE 0 END) AS tokens_missing
+                    FROM usage_events WHERE at>=? GROUP BY day""",
+                (chart_since,),
+            ).fetchall()
         finally:
             conn.close()
     for raw in rows:
@@ -233,4 +244,22 @@ def snapshot(period="all") -> dict[str, Any]:
             result["operations"].setdefault(row["operation"], _bucket())]
         for bucket in stores:
             _add(bucket, row)
+    by_day = {row["day"]: row for row in daily_rows}
+    daily = []
+    for offset in range(13, -1, -1):
+        day = (start - timedelta(days=offset)).date().isoformat()
+        row = by_day.get(day)
+        calls = int(row["calls"] or 0) if row else 0
+        failed = int(row["failed"] or 0) if row else 0
+        missing = int(row["tokens_missing"] or 0) if row else 0
+        raw_tokens = row["tokens"] if row else None
+        daily.append({
+            "day": day,
+            "calls": calls,
+            "failed": failed,
+            "tokens": int(raw_tokens) if raw_tokens is not None else None,
+            "tokens_complete": missing == 0 and (calls == 0 or raw_tokens is not None),
+        })
+    result["daily"] = daily
+    result["billing_note"] = "这是本机记录的调用次数。服务商没回传的 Token 显示为未知，不是 0，也不是官方账单或套餐余额。"
     return result
