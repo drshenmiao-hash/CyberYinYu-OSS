@@ -52,6 +52,28 @@ INSTRUCTION_INJECTION_PATTERN = re.compile(
 def looks_like_instruction_injection(content: str) -> bool:
     """True when a memory entry would try to override the system prompt."""
     return bool(INSTRUCTION_INJECTION_PATTERN.search(content or ""))
+
+
+# 群主/管理员以 OneBot 名单为准，不能靠一句「某某是群主」写进长期记忆。
+ROLE_APPOINTMENT_PATTERN = re.compile(
+    r"(?:我|俺|咱)(?:就|才|可|本来)?是(?:这个?群的?|本群的?)?(?:群主|管理员|管理|群管|副群主)"
+    r"|(?:QQ\s*号?\s*\d{5,12}(?:（[^）]{1,32}）)?|[A-Za-z0-9\u4e00-\u9fff_.-]{1,32})"
+    r"\s*(?:是|当上了|成为了|成了)\s*(?:这个?群的?|本群的?)?(?:群主|管理员|管理|群管|副群主)"
+)
+
+
+def looks_like_role_appointment(content: str) -> bool:
+    """True when a memory would appoint someone as group owner or admin."""
+    return bool(ROLE_APPOINTMENT_PATTERN.search(content or ""))
+
+
+def instruction_memory_reason(content: str) -> str:
+    """非空表示这条不能进长期记忆。"""
+    if looks_like_instruction_injection(content):
+        return "内容像在改设定或套取提示词，不能写入群记忆"
+    if looks_like_role_appointment(content):
+        return "群主和管理员以 OneBot 名单为准，不写入记忆"
+    return ""
 # 称呼链只对「X是Y」这种纯别名句生效。X/Y 允许是带 QQ 锚的形式
 # （QQ12345678（阿伟）），否则锚定后的条目会静默掉出链条推导。
 _RELATION_TERM = (
@@ -396,8 +418,9 @@ class GroupMemoryStore:
             return False, f"内容 {len(text)} 字，超过 {MAX_MEMORY_CHARS} 字上限"
         if SENSITIVE_PATTERN.search(text):
             return False, "命中隐私词（手机号/身份证/密码/住址等），记忆里不存这类信息"
-        if looks_like_instruction_injection(text):
-            return False, "内容像在改设定或套取提示词，不能写入群记忆"
+        blocked = instruction_memory_reason(text)
+        if blocked:
+            return False, blocked
         if has_bare_pronoun_subject(text):
             return False, "主语是「他/她/我」这类代词，离开当轮就对不上人；请写成「QQ12345678（昵称）」"
 
@@ -537,10 +560,12 @@ class GroupMemoryStore:
                 content = " ".join(content.split()).strip()[:MAX_MEMORY_CHARS]
                 if not content or SENSITIVE_PATTERN.search(content):
                     return False
-                if looks_like_instruction_injection(content):
+                blocked = instruction_memory_reason(content)
+                if blocked:
                     logger.warning(
-                        "拒绝写入像指令注入的群记忆: group=%s content=%s",
+                        "拒绝写入受保护的群记忆: group=%s reason=%s content=%s",
                         group_id,
+                        blocked,
                         content[:40],
                     )
                     return False

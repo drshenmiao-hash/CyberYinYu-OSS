@@ -56,6 +56,7 @@ from memory.heat_mode import HeatModeStore, switch_request
 from memory.group_memory import (
     ALLOWED_CATEGORIES,
     GroupMemoryStore,
+    instruction_memory_reason,
     render_with_current_nicknames,
 )
 from memory.memes import memes_context
@@ -2277,6 +2278,19 @@ async def review_memory_request(
     return decision
 
 
+def format_memory_confirmation_notice(reason: str, summary: str, ttl_seconds: int) -> str:
+    """告诉 owner 确认后到底会写入哪一句。只展示这一条、这一个群。"""
+    minutes = max(1, int(ttl_seconds) // 60)
+    shown = " ".join(str(summary or "").split()) or "（没有可写入的正文）"
+    why = " ".join(str(reason or "").split()) or "内容需要把关"
+    return (
+        "这条我先留着，等 owner 看过将要写入的原文再决定。\n"
+        f"原因：{why}\n"
+        f"确认后会原样写入：{shown}\n"
+        f"owner 回「确认」或「拒绝」，{minutes} 分钟内有效。只对这一条、这一个群有效。"
+    )
+
+
 def match_memory_confirmation(text: str) -> bool | None:
     """True=同意，False=拒绝，None=不是在回应待确认请求。
 
@@ -2462,9 +2476,13 @@ async def process_memory_request(
         category = str(review.get("category") or "shared_context")
         if category not in group_memory_store.allowed_categories:
             category = "shared_context"
+        blocked = instruction_memory_reason(summary)
         if has_bare_pronoun_subject(summary):
             saved = False
             notice = "这条没记：「他/她」指的是谁不清楚，补上 QQ 号或 @ 一下对方再发一次。"
+        elif blocked:
+            saved = False
+            notice = f"这条没记：{blocked}。"
         else:
             saved = group_memory_store.apply_decision(
                 group_id,
@@ -2495,11 +2513,9 @@ async def process_memory_request(
             "reason": str(review.get("reason") or "").strip(),
             "expires_at": time.time() + MEMORY_CONFIRM_TTL_SECONDS,
         }
-        minutes = max(1, MEMORY_CONFIRM_TTL_SECONDS // 60)
         reason = str(review.get("reason") or "").strip() or "内容需要把关"
-        notice = (
-            f"这条我先留着：{reason}\n"
-            f"要记的话让owner回一句「确认」，{minutes} 分钟内有效。"
+        notice = format_memory_confirmation_notice(
+            reason, _pending_memory_requests[group_id]["summary"], MEMORY_CONFIRM_TTL_SECONDS
         )
     else:
         reason = str(review.get("reason") or "").strip() or "不适合记进群记忆"
@@ -2943,29 +2959,30 @@ async def fetch_reply_context(
         image_port = image_origin.port or (443 if image_origin.scheme == "https" else 80)
         if (
             image_origin.scheme in {"http", "https"}
-            and image_origin.hostname == api_origin.hostname
+            and (image_origin.hostname or "").lower() == (api_origin.hostname or "").lower()
             and image_port == api_port
         ):
             try:
-                async with usage_stats.track_http_request(
-                    session.get(image_url, headers=headers), name="quoted_image_download"
-                ) as image_response:
-                    if image_response.status == 200:
-                        # 必须分块读满。`content.read(n)` 只返回缓冲区里此刻已有的
-                        # 字节数（实测 474 KB 的图只拿到 16 KB），截断的图片会被当成
-                        # 合法图继续用：视觉模型看到半张、#搜源 拿半张去比。同样的坑
-                        # 见 ai/saucenao.py 顶部。
-                        chunks = bytearray()
-                        async for chunk in image_response.content.iter_chunked(64 * 1024):
-                            chunks.extend(chunk)
-                            if len(chunks) > 32 * 1024 * 1024:
-                                break
-                        image_bytes = bytes(chunks)
-                        content_type = image_response.headers.get("Content-Type", "").split(";", 1)[0]
-                        if len(image_bytes) <= 32 * 1024 * 1024 and content_type.startswith("image/"):
-                            encoded = base64.b64encode(image_bytes).decode("ascii")
-                            quoted_images[index] = f"data:{content_type};base64,{encoded}"
+                # 只下载已经核对过源的 NapCat 地址。重定向如果离开这个源，
+                # download_public 会丢掉 Authorization，并按公网规则重新检查。
+                image_bytes, content_type, _final = await web_fetch_tools.download_public(
+                    image_url,
+                    headers=headers,
+                    timeout=25,
+                    max_bytes=32 * 1024 * 1024,
+                    allow_origin=NAPCAT_API,
+                    truncate=False,
+                )
+                usage_stats.record_tool("quoted_image_download", status="success", applicable=False)
+                content_type = content_type.split(";", 1)[0]
+                if content_type.startswith("image/"):
+                    encoded = base64.b64encode(image_bytes).decode("ascii")
+                    quoted_images[index] = f"data:{content_type};base64,{encoded}"
+            except web_fetch_tools.FetchError:
+                usage_stats.record_tool("quoted_image_download", status="failed", applicable=False)
+                logger.info("读取 NapCat 本地引用图片失败: message_id=%s", reply_id)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                usage_stats.record_tool("quoted_image_download", status="failed", applicable=False)
                 logger.exception("读取NapCat本地引用图片失败: message_id=%s", reply_id)
     return quoted_text[:1000], quoted_images, quoted_sender
 
@@ -3188,27 +3205,36 @@ async def download_sticker(
             origin = urlsplit(source)
             headers = dict(_STICKER_HEADERS)
             api_origin = urlsplit(NAPCAT_API)
-            if origin.hostname == api_origin.hostname and NAPCAT_TOKEN:
-                # NapCat 自己缓存的图（localhost）要带 token，公网 CDN 不用。
+            api_port = api_origin.port or (443 if api_origin.scheme == "https" else 80)
+            source_port = origin.port or (443 if origin.scheme == "https" else 80)
+            # token 只发给配置里的那个 NapCat 源（方案、主机、端口都要一致）。
+            same_api = (
+                origin.scheme in {"http", "https"}
+                and (origin.hostname or "").lower() == (api_origin.hostname or "").lower()
+                and source_port == api_port
+            )
+            if same_api and NAPCAT_TOKEN:
                 headers["Authorization"] = f"Bearer {NAPCAT_TOKEN}"
             try:
-                async with usage_stats.track_http_request(
-                    session.get(source, headers=headers, timeout=25), name="sticker_image_download"
-                ) as response:
-                    if response.status != 200:
-                        logger.info(
-                            "表情包下载失败: host=%s HTTP %s",
-                            origin.hostname,
-                            response.status,
-                        )
-                        continue
-                    chunks = bytearray()
-                    async for chunk in response.content.iter_chunked(64 * 1024):
-                        chunks.extend(chunk)
-                        if len(chunks) > limit:
-                            break
-                    blob = bytes(chunks)
+                blob, _content_type, _final = await web_fetch_tools.download_public(
+                    source,
+                    headers=headers,
+                    timeout=25,
+                    max_bytes=limit,
+                    allow_origin=NAPCAT_API if same_api else None,
+                    truncate=False,
+                )
+                usage_stats.record_tool("sticker_image_download", status="success", applicable=False)
+            except web_fetch_tools.FetchError as exc:
+                usage_stats.record_tool("sticker_image_download", status="failed", applicable=False)
+                logger.info(
+                    "表情包下载被拒绝: host=%s %s",
+                    origin.hostname,
+                    exc.user_message(),
+                )
+                continue
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                usage_stats.record_tool("sticker_image_download", status="failed", applicable=False)
                 logger.info(
                     "表情包下载异常: host=%s %s", origin.hostname, type(exc).__name__
                 )

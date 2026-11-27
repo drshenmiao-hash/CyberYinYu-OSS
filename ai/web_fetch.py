@@ -318,48 +318,130 @@ def _redirect_target(current: str, location: str | None) -> str:
     if not location or not str(location).strip():
         raise FetchError("网站给了重定向，但没有新地址。")
     target = urljoin(current, str(location).strip())
-    # urljoin 能拼出 file:、//evil 等；一律再走 assert_public_url。
+    # urljoin 能拼出 file:、//evil 等；离开 allow_origin 后一律再走 assert_public_url。
     return target
 
 
+def _origin_of(url: str) -> tuple[str, str, int] | None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, parsed.hostname.lower(), port
+
+
+def _content_type_header(value: str) -> str:
+    """保留 charset 等参数，只把媒体类型转成小写。"""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    mime, separator, rest = raw.partition(";")
+    mime = mime.strip().lower()
+    if not separator:
+        return mime
+    return f"{mime}; {rest.strip()}"
+
+
+def _headers_for(headers: dict[str, str] | None, *, keep_secrets: bool) -> dict[str, str]:
+    sent = dict(headers or {})
+    if not keep_secrets:
+        for key in list(sent):
+            if key.lower() in {"authorization", "proxy-authorization", "cookie"}:
+                del sent[key]
+    sent.setdefault("User-Agent", USER_AGENT)
+    sent.setdefault("Accept", "*/*")
+    return sent
+
+
+async def download_public(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+    max_bytes: int | None = None,
+    max_redirects: int = MAX_REDIRECTS,
+    allow_origin: str | None = None,
+    truncate: bool = True,
+) -> tuple[bytes, str, str]:
+    """下载 URL。默认只连公网；``allow_origin`` 允许配置里的那一个源（含本机 NapCat）。
+
+    返回 ``(body, content_type, final_url)``。重定向离开 ``allow_origin`` 时会丢掉
+    Authorization / Cookie，并重新按公网规则检查。``trust_env=False``，避免
+    HTTP(S)_PROXY 按主机名重新建连、绕开已经钉死的 IP。
+    """
+    import aiohttp
+
+    timeout_s = WEB_FETCH_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    limit = WEB_FETCH_MAX_BYTES if max_bytes is None else int(max_bytes)
+    trusted = _origin_of(allow_origin) if allow_origin else None
+    current = url
+    seen: set[str] = set()
+    timeout_cfg = aiohttp.ClientTimeout(total=timeout_s)
+    for hop in range(max_redirects + 1):
+        origin = _origin_of(current)
+        if origin is None:
+            raise FetchError("只支持 http/https 链接。")
+        keep_secrets = trusted is not None and origin == trusted
+        if keep_secrets:
+            current_url = current
+            connector = aiohttp.TCPConnector()
+        else:
+            current_url = await assert_public_url(current)
+            connector = aiohttp.TCPConnector(resolver=PublicHostResolver())
+        if current_url in seen:
+            raise FetchError("重定向成环。")
+        seen.add(current_url)
+        sent = _headers_for(headers, keep_secrets=keep_secrets)
+        try:
+            async with aiohttp.ClientSession(
+                connector=connector, timeout=timeout_cfg, trust_env=False
+            ) as safe:
+                async with safe.get(
+                    current_url, headers=sent, allow_redirects=False
+                ) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        if hop >= max_redirects:
+                            raise FetchError("重定向次数过多。")
+                        current = _redirect_target(
+                            current_url, response.headers.get("Location")
+                        )
+                        continue
+                    if response.status != 200:
+                        raise FetchError(f"网站返回 HTTP {response.status}。")
+                    content_type = _content_type_header(
+                        response.headers.get("Content-Type") or ""
+                    )
+                    buffer = bytearray()
+                    async for chunk in response.content.iter_chunked(CHUNK):
+                        buffer.extend(chunk)
+                        if len(buffer) >= limit:
+                            if not truncate:
+                                raise FetchError(f"内容超过 {limit} 字节上限。")
+                            logger.info("抓取超过上限，已截断: url=%s", current_url[:80])
+                            break
+                    return bytes(buffer), content_type, current_url
+        except FetchError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.info("抓取连接失败: error=%s", type(exc).__name__)
+            raise FetchError("连接这个网站失败。") from exc
+    raise FetchError("重定向次数过多。")
+
+
 @tracked_tool("web_fetch_download", applicable=False)
-async def _download(session: Any, url: str) -> tuple[bytes, str]:
-    """返回 (bytes, content_type)。超过上限直接截断，不报错。
+async def _download(session: Any, url: str) -> tuple[bytes, str, str]:
+    """返回 (bytes, content_type, final_url)。超过上限直接截断，不报错。
 
     使用独立的公网解析器，不复用调用方的 ClientSession：机器人自己的
     会话要对 NapCat 回环地址发请求，不能跟「只许访问公网」的抓取混用。
     重定向也不再交给 aiohttp 自动跟随，每跳都重新校验协议和 IP。
     """
     del session  # 调用方会话可能指向内网，抓取必须走自己的安全连接器。
-    import aiohttp
-
-    timeout = aiohttp.ClientTimeout(total=WEB_FETCH_TIMEOUT_SECONDS)
-    connector = aiohttp.TCPConnector(resolver=PublicHostResolver())
-    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
-    current = await assert_public_url(url)
-    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as safe:
-        for hop in range(MAX_REDIRECTS + 1):
-            async with safe.get(
-                current, headers=headers, allow_redirects=False
-            ) as response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    if hop >= MAX_REDIRECTS:
-                        raise FetchError("重定向次数过多。")
-                    current = await assert_public_url(
-                        _redirect_target(current, response.headers.get("Location"))
-                    )
-                    continue
-                if response.status != 200:
-                    raise FetchError(f"网站返回 HTTP {response.status}。")
-                content_type = (response.headers.get("Content-Type") or "").lower()
-                buffer = bytearray()
-                async for chunk in response.content.iter_chunked(CHUNK):
-                    buffer.extend(chunk)
-                    if len(buffer) >= WEB_FETCH_MAX_BYTES:
-                        logger.info("抓取超过上限，已截断: url=%s", current[:80])
-                        break
-                return bytes(buffer), content_type
-    raise FetchError("重定向次数过多。")
+    return await download_public(
+        url,
+        timeout=WEB_FETCH_TIMEOUT_SECONDS,
+        max_bytes=WEB_FETCH_MAX_BYTES,
+    )
 
 
 def _pdf_text(data: bytes) -> tuple[str, str]:
@@ -424,55 +506,60 @@ async def fetch_url(session: Any, url: str) -> FetchedDoc:
         raise
 
     # 1) 明显是 PDF（.pdf 结尾）：直接本地下载 + pypdf，别浪费一次官方调用。
+    final_url = url
     if _looks_like_pdf(url, ""):
-        data, content_type = await _download(session, url)
+        data, content_type, final_url = await _download(session, url)
         if not data:
             raise FetchError("下载回来是空的。")
-        if _looks_like_pdf(url, content_type) or data[:5] == b"%PDF-":
+        if _looks_like_pdf(final_url, content_type) or data[:5] == b"%PDF-":
             title, text = await asyncio.to_thread(_pdf_text, data)
         else:
-            title, text = html_to_text(data.decode("utf-8", "replace"))
+            title, text = html_to_text(_decode_html(data, content_type))
     else:
-        title, text = await _fetch_html(session, url)
+        title, text, final_url = await _fetch_html(session, url)
 
     if not text.strip():
         raise FetchError("抓到了，但正文是空的（可能要登录或者是纯图）。")
     text, truncated, total = _truncate(text)
-    doc = FetchedDoc(url=url, title=title.strip(), text=text,
-                     kind="pdf" if _looks_like_pdf(url, "") else "html",
+    doc = FetchedDoc(url=final_url or url, title=title.strip(), text=text,
+                     kind="pdf" if _looks_like_pdf(final_url or url, "") else "html",
                      truncated=truncated, total_chars=total)
     logger.info(
         "抓取完成: kind=%s %d 字%s url=%s",
-        doc.kind, total, "（已截断）" if truncated else "", url[:80],
+        doc.kind, total, "（已截断）" if truncated else "", (final_url or url)[:80],
     )
     return doc
 
 
-async def _fetch_html(session: Any, url: str) -> tuple[str, str]:
-    """先官方 fetch（干净 Markdown），失败再本地抓。返回 (title, text)。"""
+def _decode_html(data: bytes, content_type: str) -> str:
+    charset = "utf-8"
+    match = re.search(r"charset=([\w-]+)", content_type or "", re.IGNORECASE)
+    if match:
+        charset = match.group(1)
+    try:
+        return data.decode(charset, "replace")
+    except LookupError:
+        return data.decode("utf-8", "replace")
+
+
+async def _fetch_html(session: Any, url: str) -> tuple[str, str, str]:
+    """先官方 fetch（干净 Markdown），失败再本地抓。返回 (title, text, final_url)。"""
     from ai import deepseek_tools
 
     if deepseek_tools.DEEPSEEK_TOOLS_FETCH_ENABLED and deepseek_tools.availability()[0]:
         try:
             page = await deepseek_tools.fetch(session, url)
             if page.content.strip():
-                return page.title, page.content
+                return page.title, page.content, url
             logger.info("官方 fetch 返回空正文，改本地抓: %s", url[:80])
         except deepseek_tools.DeepSeekToolError as exc:
             logger.info("官方 fetch 失败（%s），改本地抓: %s", str(exc)[:80], url[:80])
 
-    data, content_type = await _download(session, url)
+    data, content_type, final_url = await _download(session, url)
     if data[:5] == b"%PDF-":
-        return await asyncio.to_thread(_pdf_text, data)
-    charset = "utf-8"
-    match = re.search(r"charset=([\w-]+)", content_type)
-    if match:
-        charset = match.group(1)
-    try:
-        html = data.decode(charset, "replace")
-    except LookupError:
-        html = data.decode("utf-8", "replace")
-    return html_to_text(html)
+        title, text = await asyncio.to_thread(_pdf_text, data)
+        return title, text, final_url
+    return (*html_to_text(_decode_html(data, content_type)), final_url)
 
 
 def format_for_model(doc: FetchedDoc) -> str:
