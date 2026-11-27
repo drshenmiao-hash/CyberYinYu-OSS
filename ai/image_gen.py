@@ -204,6 +204,14 @@ async def _resolve_blob(
     url, blob = _extract_payload(item)
     if not blob and url:
         try:
+            from ai.web_fetch import FetchError, assert_public_url
+
+            try:
+                url = await assert_public_url(url)
+            except FetchError as exc:
+                raise ImageGenError(
+                    f"结果地址不安全: {exc}", "图出来了但下载地址不可用，再试一次。"
+                ) from exc
             async with track_http_request(
                 session.get(url, headers=_IMAGE_HEADERS, timeout=max(30.0, float(timeout_seconds))),
                 name="generated_image_download",
