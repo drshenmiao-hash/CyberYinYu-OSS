@@ -22,6 +22,7 @@ import base64
 import io
 import logging
 import re
+from urllib.parse import urljoin
 import time
 from dataclasses import dataclass
 
@@ -206,21 +207,42 @@ async def _resolve_blob(
         try:
             from ai.web_fetch import FetchError, assert_public_url
 
-            try:
-                url = await assert_public_url(url)
-            except FetchError as exc:
-                raise ImageGenError(
-                    f"结果地址不安全: {exc}", "图出来了但下载地址不可用，再试一次。"
-                ) from exc
-            async with track_http_request(
-                session.get(url, headers=_IMAGE_HEADERS, timeout=max(30.0, float(timeout_seconds))),
-                name="generated_image_download",
-            ) as download:
-                if download.status != 200:
+            timeout = max(30.0, float(timeout_seconds))
+            current = url
+            blob = b""
+            for hop in range(5):
+                try:
+                    current = await assert_public_url(current)
+                except FetchError as exc:
                     raise ImageGenError(
-                        f"下载结果 HTTP {download.status}", "图出来了但下载不下来，再试一次。"
-                    )
-                blob = await _read_capped(download, MAX_DOWNLOAD_BYTES)
+                        f"结果地址不安全: {exc}", "图出来了但下载地址不可用，再试一次。"
+                    ) from exc
+                async with track_http_request(
+                    session.get(
+                        current,
+                        headers=_IMAGE_HEADERS,
+                        timeout=timeout,
+                        allow_redirects=False,
+                    ),
+                    name="generated_image_download",
+                ) as download:
+                    if download.status in {301, 302, 303, 307, 308}:
+                        location = download.headers.get("Location")
+                        if not location:
+                            raise ImageGenError(
+                                "结果重定向没有新地址", "图出来了但下载地址不可用，再试一次。"
+                            )
+                        current = urljoin(current, str(location))
+                        continue
+                    if download.status != 200:
+                        raise ImageGenError(
+                            f"下载结果 HTTP {download.status}", "图出来了但下载不下来，再试一次。"
+                        )
+                    blob = await _read_capped(download, MAX_DOWNLOAD_BYTES)
+                    url = current
+                    break
+            else:
+                raise ImageGenError("结果地址重定向过多", "图出来了但下载地址不可用，再试一次。")
         except ImageGenError:
             raise
         except Exception as exc:

@@ -78,3 +78,45 @@ def test_hourly_and_daily_limits_are_independent(tmp_path: Path) -> None:
         assert daily.try_consume("u", 60)[0]
     assert hourly.try_consume("u", 3)[0] is False
     assert daily.try_consume("u", 60)[0] is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_blob_rejects_redirect_to_loopback() -> None:
+    class Response:
+        status = 302
+        headers = {"Location": "http://127.0.0.1/secret.png"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        @property
+        def content(self):
+            raise AssertionError("must not read a redirected private body")
+
+    class Session:
+        def get(self, url, *args, **kwargs):
+            assert kwargs.get("allow_redirects") is False
+            return Response()
+
+    class Item:
+        url = "https://example.com/image.png"
+        b64_json = None
+
+    # The first URL must look public to reach the redirect branch.
+    import ai.web_fetch as web_fetch
+
+    async def allow_first(url: str) -> str:
+        if "127.0.0.1" in url:
+            raise web_fetch.FetchError("这个地址指向内网，不能打开。", kind="blocked")
+        return url
+
+    # Patch via the module image_gen imports inside the function.
+    from unittest.mock import patch
+
+    with patch("ai.web_fetch.assert_public_url", side_effect=allow_first):
+        with pytest.raises(image_gen.ImageGenError) as exc:
+            await image_gen._resolve_blob(Item(), Session(), 30)
+    assert "不可用" in exc.value.user_message() or "不安全" in str(exc.value)
