@@ -1,0 +1,63 @@
+name: ci
+
+# PR 与分支推送的质量检查。不在打 tag 时运行，以免与
+# 既有的 tag 自动发布工作流抢跑或产生额外费用。
+# 全部测试使用本地夹具与模拟服务，不会调用真实模型 API。
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Syntax check
+        run: |
+          python -m compileall -q .
+          python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8')) for p in pathlib.Path('.').rglob('*.py') if '.venv' not in p.parts]"
+
+      - name: Run automated tests
+        env:
+          AI_API_KEY: test-not-a-real-key
+          BOT_QQ: "1000000000"
+          OWNER_QQ: "1000000001"
+          NAPCAT_TOKEN: test-napcat-token
+        run: python -m pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Build release archives and check sensitive files
+        run: python -m pytest -q tests/test_packaging.py
