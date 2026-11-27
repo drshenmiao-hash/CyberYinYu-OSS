@@ -33,7 +33,10 @@ mkdir -p "$APP_DIR"
 if [ "$SRC_DIR" != "$APP_DIR" ]; then
   tar -C "$SRC_DIR" \
       --exclude='.git' --exclude='__pycache__' --exclude='dist' \
-      --exclude='otowa.env' --exclude='logs' --exclude='data' \
+      --exclude='.venv' --exclude='venv' --exclude='*.pyc' \
+      --exclude='otowa.env' --exclude='otowa.env.*' \
+      --exclude='logs' --exclude='data' --exclude='*.log' --exclude='*.sqlite3' \
+      --exclude='memory/groups' --exclude='memory/global.json' \
       -cf - . | tar -C "$APP_DIR" -xf -
 fi
 mkdir -p "$APP_DIR/logs" "$APP_DIR/data"

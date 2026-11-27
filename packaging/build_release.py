@@ -37,9 +37,56 @@ def _git_paths(*options: str) -> set[Path]:
     return {Path(os.fsdecode(name)) for name in result.stdout.split(b"\0") if name}
 
 
+# 即使被误加入 Git 跟踪，这些本地密钥/运行时数据也不得进入发布包。
+_FORBIDDEN_NAMES = {
+    "otowa.env",
+    ".env",
+    "global.json",
+    "heat_mode.json",
+    "tool_rate_limits.sqlite3",
+    "usage.sqlite3",
+}
+_FORBIDDEN_PREFIXES = (
+    "logs/",
+    "data/",
+    "memory/groups/",
+    "dist/",
+    ".venv/",
+    "venv/",
+)
+_FORBIDDEN_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".sqlite3",
+    ".log",
+)
+
+
+def is_sensitive_release_path(relative: Path) -> bool:
+    """True when a path must never appear in a release archive."""
+    posix = relative.as_posix()
+    name = relative.name
+    if name in _FORBIDDEN_NAMES or name.startswith("otowa.env."):
+        return True
+    if name.startswith(".env.") and name != ".env.example":
+        return True
+    if posix == "memory/global.json" or posix.startswith("memory/groups/"):
+        return True
+    if any(posix == prefix.rstrip("/") or posix.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES):
+        return True
+    return name.endswith(_FORBIDDEN_SUFFIXES)
+
+
 def _copy_sources(destination: Path) -> None:
     # 配置备份即使被暂存，也继续按 Git 忽略规则排除。
     files = _git_paths() - _git_paths("--ignored", "--exclude-standard")
+    blocked = sorted(path for path in files if is_sensitive_release_path(path))
+    if blocked:
+        listing = ", ".join(path.as_posix() for path in blocked[:8])
+        extra = "" if len(blocked) <= 8 else f" 等 {len(blocked)} 个"
+        raise SystemExit(f"发布包包含敏感文件，已中止：{listing}{extra}")
     for relative in sorted(files):
         source = ROOT / relative
         if source.resolve() != source or not source.is_file():
