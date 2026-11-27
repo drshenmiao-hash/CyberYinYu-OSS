@@ -1126,15 +1126,7 @@ async def _fetch_tool_payload(http: aiohttp.ClientSession, raw_arguments: str, s
         logger.exception("自动抓取异常: url=%s", url[:80])
         return "打开链接时出错了，换用已有信息回答，并说明原文没读到。"
 
-    header = f"[已打开链接] {doc.title or '(无标题)'}\n{doc.url}\n"
-    if doc.truncated:
-        header += (
-            f"（原文共 {doc.total_chars} 字，太长，保留了开头和结尾、省略了中间；"
-            "中间那部分你真没读到，别编）\n"
-        )
-    else:
-        header += f"（原文共 {doc.total_chars} 字，全文都在下面）\n"
-    return f"{header}\n{doc.text}"
+    return web_fetch_tools.format_for_model(doc)
 
 
 async def complete_with_search_tool(
@@ -4647,12 +4639,28 @@ async def _answer_in_conversation(
             logger.exception("处理消息失败 (type=%s, id=%s)", message_type, target_id)
 
 
+# 反向 WS 同时只接受一条 NapCat 连接。重连时旧连接可能还没被对端关掉，
+# 若两条 handler 一起读事件，同一条消息会被处理两遍。
+_active_onebot_ws: web.WebSocketResponse | None = None
+_active_onebot_ws_lock = asyncio.Lock()
+
+
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     if NAPCAT_TOKEN and request.headers.get("Authorization") != f"Bearer {NAPCAT_TOKEN}":
         raise web.HTTPUnauthorized(text="Invalid OneBot token")
 
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
+    global _active_onebot_ws
+    async with _active_onebot_ws_lock:
+        previous = _active_onebot_ws
+        _active_onebot_ws = ws
+    if previous is not None and not previous.closed:
+        logger.warning("检测到新的 NapCat 连接，正在关闭旧的 WebSocket，避免重复处理事件")
+        try:
+            await previous.close()
+        except Exception:
+            logger.exception("关闭旧的 NapCat WebSocket 失败")
     diagnostics["ws_connected"] = True
     logger.info("NapCat OneBot WebSocket 已连接")
     session: aiohttp.ClientSession = request.app["http_session"]
@@ -4680,7 +4688,10 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             elif msg.type in {aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE}:
                 break
     finally:
-        diagnostics["ws_connected"] = False
+        # 只有当前这条连接结束时才标断开：关掉被顶替的旧连接时不能把新连接的状态清掉。
+        if _active_onebot_ws is ws:
+            _active_onebot_ws = None
+            diagnostics["ws_connected"] = False
         logger.info("NapCat OneBot WebSocket 已断开")
     return ws
 
@@ -4698,6 +4709,11 @@ async def status_handler(_: web.Request) -> web.Response:
 async def on_startup(app: web.Application) -> None:
     timeout = aiohttp.ClientTimeout(total=30)
     app["http_session"] = aiohttp.ClientSession(timeout=timeout)
+    if not NAPCAT_TOKEN:
+        logger.warning(
+            "NAPCAT_TOKEN 为空：OneBot WebSocket 不做鉴权。"
+            "请只绑定 127.0.0.1，并尽快在 otowa.env 里设置 token。"
+        )
     logger.info(
         "并发配置: 同时回复上限=%d 单会话积压上限=%d 全局在途上限=%d",
         MAX_CONCURRENT_REPLIES,
@@ -4726,6 +4742,10 @@ async def on_cleanup(app: web.Application) -> None:
     # 看图通道同理：换了端点就会多一个 client。
     if vision_client is not client:
         await vision_client.close()
+    if polish_client is not client:
+        await polish_client.close()
+    if image_gen_client is not client:
+        await image_gen_client.close()
 
 
 def create_app() -> web.Application:
